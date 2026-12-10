@@ -200,6 +200,15 @@ DIM_FRESHDESK_CONVERSATION_SUMMARY_TABLE = "silver.silver_layer.dim_freshdesk_ti
 KB_CONFLUENCE_CUSTOMER_CONTEXT_TABLE = "silver.silver_layer.kb_confluence_customer_context"
 FCT_CONTRACTS_TABLE = "silver.silver_layer.fct_contracts"
 
+# Product usage for the health score. Pendo was retired on 2026-10-07; usage now
+# comes from the IIS access logs Sumo Logic collects from customers' Production
+# environments. Keep these in step with notebooks/CustomerHealthScore.py (STEP 2).
+SUMO_EVENTS_TABLE = "silver.silver_layer.sumo_master_enriched"
+# Service / API user names, matched on whole parts of the name before any '@'.
+SUMO_SERVICE_USER_RE = "(^|[._-])(api|svc|service|integration|apppool|system|admin|monitor|probe|scheduler|batch|sumo)([._-]|$)"
+# Fewer distinct users than this in the previous 30 days: no % change is scored.
+MIN_USAGE_BASELINE = 5
+
 # fct_contracts as the app should read it. Query this, not FCT_CONTRACTS_TABLE.
 # - ACCOUNT_ID: some Finance-app rows arrive without a Salesforce ID, so fall back
 #   to an exact, unambiguous account-name match in dim_customers.
@@ -734,7 +743,8 @@ class DatabricksService:
 
         Components (deductions from 100):
         - Contract Renewal (max -20): Based on days to renewal
-        - Pendo Product Usage (max -35): Based on product usage and user activity trends
+        - Product Usage (max -35): Sumo Logic distinct users, last 30d vs prior 30d
+          (Pendo until it was retired on 2026-10-07)
         - Freshdesk Support (max -30): Based on open tickets and sentiment
         - Gong Sentiment (max -15): Based on risk vs engagement tracker signals over 90d
 
@@ -795,16 +805,20 @@ class DatabricksService:
         pendo_detail = ""
         
         try:
-            # Use pre-fetched data if available, otherwise query individually
+            # Use pre-fetched data if available, otherwise query individually.
+            # Usage comes from Sumo Logic (Pendo retired 2026-10-07); names keep "pendo".
             if pendo_data is None:
-                pendo_data = self._get_pendo_engagement_metrics(account_name)
+                pendo_data = self._get_usage_metrics_for_account(account_id)
             if pendo_data:
                 has_pendo = True
                 current_visitors = pendo_data.get("current_visitors", 0)
                 previous_visitors = pendo_data.get("previous_visitors", 0)
-                
+
                 # Calculate change percentage
-                if previous_visitors > 0:
+                if 0 < previous_visitors < MIN_USAGE_BASELINE:
+                    pendo_deduction = 0
+                    pendo_detail = f"{current_visitors} users (was {previous_visitors}; too few to score a trend)"
+                elif previous_visitors > 0:
                     change_pct = ((current_visitors - previous_visitors) / previous_visitors) * 100
                     
                     if current_visitors == 0:
@@ -832,13 +846,13 @@ class DatabricksService:
                     pendo_deduction = 20
                     pendo_detail = "No activity recorded"
             else:
-                pendo_detail = "No Pendo integration"
+                pendo_detail = "No usage data (Sumo)"
         except Exception as e:
-            logger.warning(f"Error getting Pendo engagement: {e}")
+            logger.warning(f"Error getting Sumo usage: {e}")
             pendo_detail = "Unable to fetch data"
-        
+
         factors.append(HealthScoreFactor(
-            name="Pendo Product Usage",
+            name="Product Usage",
             points=pendo_deduction,
             max_points=35,
             detail=pendo_detail,
@@ -1090,9 +1104,12 @@ class DatabricksService:
             icon="📅"
         ))
         
-        # 2. PENDO PRODUCT USAGE (max 40 point deduction)
+        # 2. PRODUCT USAGE (max 40 point deduction) — Sumo Logic users; names keep "pendo"
         if has_pendo:
-            if previous_visitors > 0:
+            if 0 < previous_visitors < MIN_USAGE_BASELINE:
+                pendo_deduction = 0
+                pendo_detail = f"{current_visitors} users (was {previous_visitors}; too few to score a trend)"
+            elif previous_visitors > 0:
                 change_pct = ((current_visitors - previous_visitors) / previous_visitors) * 100
                 
                 if current_visitors == 0:
@@ -1121,10 +1138,10 @@ class DatabricksService:
                 pendo_detail = "No activity recorded"
         else:
             pendo_deduction = 0
-            pendo_detail = "No Pendo integration"
-        
+            pendo_detail = "No usage data (Sumo)"
+
         factors.append(HealthScoreFactor(
-            name="Pendo Product Usage",
+            name="Product Usage",
             points=pendo_deduction,
             max_points=35,
             detail=pendo_detail,
@@ -1190,70 +1207,72 @@ class DatabricksService:
 
         return factors
 
-    def _get_all_pendo_metrics_batch(self, conn, account_names: List[str]) -> dict:
+    def _get_all_usage_metrics_batch(self, conn, account_ids: List[str]) -> dict:
         """
-        Batch fetch Pendo metrics for multiple accounts in ONE query.
-        Returns dict[account_name -> metrics_dict] keyed by INPUT account names.
-        Uses case-insensitive matching to handle name variations.
+        Product usage for the health score, from Sumo Logic (Pendo was retired 2026-10-07).
+
+        Returns dict[account_id -> {"current_visitors", "previous_visitors"}]: distinct
+        Production users in the last 30 whole days vs the 30 before, service accounts
+        excluded. Accounts with no Sumo traffic in 60 days are absent. Returns {} when
+        the Sumo feed is more than 2 days stale, so an outage can't read as a usage drop.
+        Same logic as STEP 2 of notebooks/CustomerHealthScore.py.
         """
-        PENDO_ACCOUNTS = "silver.silver_layer.dim_pendo_account_customers"
-        PENDO_ACCOUNT_DAILY = "silver.silver_layer.fct_pendo_account_daily_metrics"
-        
-        result = {}
-        if not account_names or conn is None:
+        result: dict = {}
+        ids = [a for a in (account_ids or []) if a]
+        if not ids or conn is None:
             return result
-        
+
+        ids_in = ", ".join(f"'{self._sql_escape(a)}'" for a in ids)
+        query = f"""
+            WITH feed AS (
+                SELECT MAX(event_timestamp) AS latest_event
+                FROM {SUMO_EVENTS_TABLE}
+                WHERE environment_guess = 'Production'
+            )
+            SELECT
+                s.resolved_account_id,
+                COUNT(DISTINCT CASE WHEN s.event_timestamp >= DATE_SUB(CURRENT_DATE(), 30)
+                                    THEN LOWER(s.user) END) AS current_visitors,
+                COUNT(DISTINCT CASE WHEN s.event_timestamp <  DATE_SUB(CURRENT_DATE(), 30)
+                                    THEN LOWER(s.user) END) AS previous_visitors
+            FROM {SUMO_EVENTS_TABLE} s
+            CROSS JOIN feed f
+            WHERE f.latest_event >= DATE_SUB(CURRENT_DATE(), 2)
+              AND s.resolved_account_id IN ({ids_in})
+              AND s.environment_guess = 'Production'
+              AND s.log_source = 'iis_access_log'
+              AND s.event_timestamp >= DATE_SUB(CURRENT_DATE(), 60)
+              AND s.event_timestamp <  CURRENT_DATE()
+              AND s.user IS NOT NULL AND s.user NOT IN ('', '-')
+              AND NOT REGEXP_EXTRACT(LOWER(s.user), '^([^@]*)', 1) RLIKE '{SUMO_SERVICE_USER_RE}'
+            GROUP BY s.resolved_account_id
+        """
         try:
             cursor = conn.cursor()
-            
-            # Build lookup map: lowercase -> original input name
-            input_name_lookup = {name.lower().strip(): name for name in account_names if name}
-            
-            # Escape all account names for SQL
-            safe_names = [self._sql_escape(name) for name in account_names if name]
-            if not safe_names:
-                return result
-            
-            names_in = ", ".join([f"'{n}'" for n in safe_names])
-            
-            # Query using case-insensitive match (LOWER)
-            batch_query = f"""
-                WITH account_pendo_ids AS (
-                    SELECT pc.name as pendo_name, pc.id as pendo_id
-                    FROM {PENDO_ACCOUNTS} pc
-                    WHERE LOWER(TRIM(pc.name)) IN ({", ".join([f"LOWER('{n}')" for n in safe_names])})
-                )
-                SELECT 
-                    api.pendo_name,
-                    SUM(CASE WHEN p.date_day >= DATE_SUB(CURRENT_DATE(), 30) THEN COALESCE(p.count_active_visitors, 0) ELSE 0 END) as current_visitors,
-                    SUM(CASE WHEN p.date_day >= DATE_SUB(CURRENT_DATE(), 60) AND p.date_day < DATE_SUB(CURRENT_DATE(), 30) THEN COALESCE(p.count_active_visitors, 0) ELSE 0 END) as previous_visitors
-                FROM account_pendo_ids api
-                LEFT JOIN {PENDO_ACCOUNT_DAILY} p ON p.account_id = api.pendo_id AND p.date_day >= DATE_SUB(CURRENT_DATE(), 60)
-                GROUP BY api.pendo_name
-            """
-            
-            cursor.execute(batch_query)
+            cursor.execute(query)
             rows = cursor.fetchall()
             cursor.close()
-            
-            # Map results back to INPUT names (not Pendo names)
             for row in rows:
-                pendo_name = row[0]
-                if pendo_name:
-                    # Find matching input name via case-insensitive lookup
-                    lookup_key = pendo_name.lower().strip()
-                    original_input_name = input_name_lookup.get(lookup_key, pendo_name)
-                    result[original_input_name] = {
+                if row[0]:
+                    result[row[0]] = {
                         "current_visitors": int(row[1] or 0),
                         "previous_visitors": int(row[2] or 0),
                     }
-            
-            logger.info(f"Batch Pendo query returned metrics for {len(result)} accounts")
-            return result
-            
+            logger.info(f"Batch Sumo usage query returned metrics for {len(result)} accounts")
         except Exception as e:
-            logger.warning(f"_get_all_pendo_metrics_batch error: {e}")
-            return result
+            logger.warning(f"_get_all_usage_metrics_batch error: {e}")
+        return result
+
+    def _get_usage_metrics_for_account(self, account_id: Optional[str]) -> Optional[dict]:
+        """Sumo usage for one account (own connection); None when there is none."""
+        if not account_id:
+            return None
+        try:
+            with self.get_connection() as conn:
+                return self._get_all_usage_metrics_batch(conn, [account_id]).get(account_id)
+        except Exception as e:
+            logger.warning(f"_get_usage_metrics_for_account error: {e}")
+            return None
 
     def _get_all_freshdesk_metrics_batch(self, conn, account_names: List[str]) -> dict:
         """
@@ -1320,69 +1339,6 @@ class DatabricksService:
         except Exception as e:
             logger.warning(f"_get_all_freshdesk_metrics_batch error: {e}")
             return result
-
-    def _get_pendo_engagement_metrics(self, account_name: str) -> Optional[dict]:
-        """
-        Get Pendo engagement metrics for an account.
-        Returns current 30-day and previous 30-day metrics for comparison.
-        """
-        PENDO_ACCOUNTS = "silver.silver_layer.dim_pendo_account_customers"
-        PENDO_ACCOUNT_DAILY = "silver.silver_layer.fct_pendo_account_daily_metrics"
-        
-        try:
-            with self.get_connection() as conn:
-                if conn is None:
-                    return None
-                
-                safe_name = self._sql_escape(account_name)
-                cursor = conn.cursor()
-                
-                # Find pendo account IDs
-                id_query = f"""
-                    SELECT pc.id
-                    FROM {PENDO_ACCOUNTS} pc
-                    WHERE pc.name = '{safe_name}'
-                """
-                cursor.execute(id_query)
-                pendo_rows = cursor.fetchall()
-                pendo_ids = [r[0] for r in pendo_rows if r[0]]
-                
-                if not pendo_ids:
-                    cursor.close()
-                    return None
-                
-                ids_in = ", ".join([f"'{self._sql_escape(pid)}'" for pid in pendo_ids])
-                
-                # Get 30-day metrics (current and previous)
-                metrics_query = f"""
-                    SELECT
-                        SUM(CASE WHEN date_day >= DATE_SUB(CURRENT_DATE(), 30) THEN count_active_visitors ELSE 0 END) as current_visitors,
-                        SUM(CASE WHEN date_day >= DATE_SUB(CURRENT_DATE(), 60) AND date_day < DATE_SUB(CURRENT_DATE(), 30) THEN count_active_visitors ELSE 0 END) as previous_visitors,
-                        SUM(CASE WHEN date_day >= DATE_SUB(CURRENT_DATE(), 30) THEN COALESCE(sum_minutes, 0) ELSE 0 END) as current_minutes,
-                        SUM(CASE WHEN date_day >= DATE_SUB(CURRENT_DATE(), 60) AND date_day < DATE_SUB(CURRENT_DATE(), 30) THEN COALESCE(sum_minutes, 0) ELSE 0 END) as previous_minutes,
-                        COUNT(DISTINCT CASE WHEN date_day >= DATE_SUB(CURRENT_DATE(), 30) THEN date_day END) as current_days,
-                        COUNT(DISTINCT CASE WHEN date_day >= DATE_SUB(CURRENT_DATE(), 60) AND date_day < DATE_SUB(CURRENT_DATE(), 30) THEN date_day END) as previous_days
-                    FROM {PENDO_ACCOUNT_DAILY}
-                    WHERE account_id IN ({ids_in})
-                      AND date_day >= DATE_SUB(CURRENT_DATE(), 60)
-                """
-                cursor.execute(metrics_query)
-                row = cursor.fetchone()
-                cursor.close()
-                
-                if row:
-                    return {
-                        "current_visitors": int(row[0] or 0),
-                        "previous_visitors": int(row[1] or 0),
-                        "current_minutes": float(row[2] or 0),
-                        "previous_minutes": float(row[3] or 0),
-                        "current_days": int(row[4] or 0),
-                        "previous_days": int(row[5] or 0),
-                    }
-                return None
-        except Exception as e:
-            logger.warning(f"_get_pendo_engagement_metrics error: {e}")
-            return None
 
     def _derive_primary_signal_from_health(
         self, health_detail: HealthScoreDetail
@@ -1556,7 +1512,7 @@ class DatabricksService:
                 {type_join}
                 WHERE h.score_date = (SELECT MAX(score_date) FROM {HEALTH_SCORES_TABLE})
                   AND h.has_pendo = true
-                  AND h.previous_visitors > 0
+                  AND h.previous_visitors >= {MIN_USAGE_BASELINE}
                   AND ((h.current_visitors - h.previous_visitors) * 100.0 / h.previous_visitors) <= -20
                   {type_filter}
             """
@@ -1628,6 +1584,7 @@ class DatabricksService:
 
         def _pendo_deduction(cv, pv, has_pendo):
             if not has_pendo: return 0
+            if 0 < pv < MIN_USAGE_BASELINE: return 0
             if pv > 0 and cv == 0: return 40
             if pv > 0:
                 pct = ((cv - pv) / pv) * 100
@@ -3119,7 +3076,8 @@ class DatabricksService:
                 if not precomputed_scores:
                     logger.warning("Pre-computed scores not available, falling back to real-time calculation")
                     all_account_names = [row[1] for row in raw_accounts if row[1]]
-                    pendo_metrics_batch = self._get_all_pendo_metrics_batch(conn, all_account_names)
+                    all_account_ids = [row[0] for row in raw_accounts if row[0]]
+                    pendo_metrics_batch = self._get_all_usage_metrics_batch(conn, all_account_ids)
                     freshdesk_metrics_batch = self._get_all_freshdesk_metrics_batch(conn, all_account_names)
                 
                 accounts = []
@@ -3159,12 +3117,14 @@ class DatabricksService:
                         if not pendo_metrics_batch and not freshdesk_metrics_batch:
                             # Lazy load batch data if needed for fallback
                             all_account_names = [row[1] for row in raw_accounts if row[1]]
-                            pendo_metrics_batch = self._get_all_pendo_metrics_batch(conn, all_account_names)
+                            all_account_ids = [row[0] for row in raw_accounts if row[0]]
+                            pendo_metrics_batch = self._get_all_usage_metrics_batch(conn, all_account_ids)
                             freshdesk_metrics_batch = self._get_all_freshdesk_metrics_batch(conn, all_account_names)
                         health_detail = self.calculate_health_score_detail(
                             account_name=name or "Unknown",
                             renewal_days=renewal_days,
-                            pendo_data=pendo_metrics_batch.get(name),
+                            # {} = no Sumo usage; avoids a per-account query in this loop
+                            pendo_data=pendo_metrics_batch.get(account_id, {}),
                             freshdesk_data=freshdesk_metrics_batch.get(name),
                             account_id=account_id,
                         )
@@ -3262,8 +3222,11 @@ class DatabricksService:
                     scoring_version="error"
                 )
             
-            # Fetch Pendo and Freshdesk data for this single account
-            pendo_data = self._get_all_pendo_metrics_batch(conn, [account_name]).get(account_name)
+            # Fetch Sumo usage (by Salesforce id) and Freshdesk data for this single account
+            pendo_data = (
+                self._get_all_usage_metrics_batch(conn, [account_id]).get(account_id, {})
+                if account_id else {}
+            )
             freshdesk_data = self._get_all_freshdesk_metrics_batch(conn, [account_name]).get(account_name)
             
             # Fetch Gong sentiment data for this account

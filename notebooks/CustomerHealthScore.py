@@ -123,24 +123,63 @@ arr_df = spark.sql("""
 print(f"ARR materiality data loaded: {arr_df.count()}")
 
 # ═══════════════════════════════════════════════════════════════
-# STEP 2: Get Pendo metrics (30-day current vs 30-60 day previous)
+# STEP 2: Product usage from Sumo Logic (last 30 days vs the 30 before)
+#
+# Pendo was retired on 2026-10-07 (its tables are frozen at that date).
+# Usage now comes from the IIS access logs that Sumo Logic collects from
+# each customer's hosted Production environment:
+# - joined on resolved_account_id (Salesforce account id): no name matching
+# - distinct users per window; service / API accounts excluded
+# - whole days only (today's partial load is excluded)
+# - if the Sumo feed is more than 2 days stale, no account gets usage data
+#   (so no usage deduction): a feed outage must not look like a usage drop
+#
+# Column names stay current_visitors / previous_visitors / has_pendo so the
+# history table, backend and UI keep working unchanged.
 # ═══════════════════════════════════════════════════════════════
 
-pendo_df = spark.sql("""
+SUMO_EVENTS = "silver.silver_layer.sumo_master_enriched"
+# Matched against the part of the user name before any '@', on whole name
+# parts (prod_api, svc_x, nget_integration), so a person like "japittma" stays.
+SUMO_SERVICE_USER_RE = "(^|[._-])(api|svc|service|integration|apppool|system|admin|monitor|probe|scheduler|batch|sumo)([._-]|$)"
+# Fewer distinct users than this in the previous window: too small to score
+# a % change (1 -> 0 users would otherwise cost 35 points).
+MIN_USAGE_BASELINE = 5
+
+sumo_latest = spark.sql(f"""
+    SELECT MAX(event_timestamp) FROM {SUMO_EVENTS} WHERE environment_guess = 'Production'
+""").collect()[0][0]
+print(f"Sumo latest Production event: {sumo_latest}")
+
+usage_df = spark.sql(f"""
+    WITH feed AS (
+        SELECT MAX(event_timestamp) AS latest_event
+        FROM {SUMO_EVENTS}
+        WHERE environment_guess = 'Production'
+    )
     SELECT
-        pc.name AS account_name,
-        SUM(CASE WHEN p.date_day >= DATE_SUB(CURRENT_DATE(), 30)
-            THEN COALESCE(p.count_active_visitors, 0) ELSE 0 END) as current_visitors,
-        SUM(CASE WHEN p.date_day >= DATE_SUB(CURRENT_DATE(), 60)
-                  AND p.date_day < DATE_SUB(CURRENT_DATE(), 30)
-            THEN COALESCE(p.count_active_visitors, 0) ELSE 0 END) as previous_visitors
-    FROM silver.silver_layer.dim_pendo_account_customers pc
-    LEFT JOIN silver.silver_layer.fct_pendo_account_daily_metrics p
-        ON p.account_id = pc.id AND p.date_day >= DATE_SUB(CURRENT_DATE(), 60)
-    GROUP BY pc.name
+        s.resolved_account_id AS account_id,
+        COUNT(DISTINCT CASE WHEN s.event_timestamp >= DATE_SUB(CURRENT_DATE(), 30)
+                            THEN LOWER(s.user) END) AS current_visitors,
+        COUNT(DISTINCT CASE WHEN s.event_timestamp <  DATE_SUB(CURRENT_DATE(), 30)
+                            THEN LOWER(s.user) END) AS previous_visitors
+    FROM {SUMO_EVENTS} s
+    CROSS JOIN feed f
+    WHERE f.latest_event >= DATE_SUB(CURRENT_DATE(), 2)
+      AND s.environment_guess = 'Production'
+      AND s.log_source = 'iis_access_log'
+      AND s.resolved_account_id IS NOT NULL
+      AND s.event_timestamp >= DATE_SUB(CURRENT_DATE(), 60)
+      AND s.event_timestamp <  CURRENT_DATE()
+      AND s.user IS NOT NULL AND s.user NOT IN ('', '-')
+      AND NOT REGEXP_EXTRACT(LOWER(s.user), '^([^@]*)', 1) RLIKE '{SUMO_SERVICE_USER_RE}'
+    GROUP BY s.resolved_account_id
 """)
 
-print(f"Pendo metrics loaded: {pendo_df.count()}")
+usage_count = usage_df.count()
+print(f"Sumo usage loaded: {usage_count} accounts")
+if usage_count == 0:
+    print("⚠️ No Sumo usage (feed stale or empty): usage deduction skipped for all accounts")
 
 # ═══════════════════════════════════════════════════════════════
 # STEP 3: Get Freshdesk ticket counts
@@ -206,10 +245,7 @@ print(f"Gong sentiment data loaded: {gong_df.count()} accounts with tracker sign
 
 joined_df = accounts_df \
     .join(arr_df, "account_id", "left") \
-    .join(pendo_df,
-          F.lower(F.trim(accounts_df.account_name)) == F.lower(F.trim(pendo_df.account_name)),
-          "left") \
-    .drop(pendo_df.account_name) \
+    .join(usage_df, "account_id", "left") \
     .join(freshdesk_df,
           F.lower(F.trim(accounts_df.account_name)) == F.lower(F.trim(freshdesk_df.account_name)),
           "left") \
@@ -277,10 +313,13 @@ def calculate_health_score(renewal_days, current_visitors, previous_visitors,
         materiality_ratio = nearest_arr / total_account_arr
         renewal_deduction = int(round(renewal_deduction * materiality_ratio))
 
-    # 2. PENDO DEDUCTION (max 35)
+    # 2. PRODUCT USAGE DEDUCTION (max 35) — Sumo Logic distinct users
+    # (variables keep their Pendo-era names; see STEP 2)
     pendo_deduction = 0
     if has_pendo:
-        if previous_visitors and previous_visitors > 0:
+        if previous_visitors and 0 < previous_visitors < MIN_USAGE_BASELINE:
+            pendo_deduction = 0  # Baseline too small to score a % change
+        elif previous_visitors and previous_visitors > 0:
             change_pct = ((current_visitors - previous_visitors) / previous_visitors) * 100
 
             if current_visitors == 0:
