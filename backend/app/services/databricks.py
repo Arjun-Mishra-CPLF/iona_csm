@@ -209,6 +209,16 @@ SUMO_SERVICE_USER_RE = "(^|[._-])(api|svc|service|integration|apppool|system|adm
 # Fewer distinct users than this in the previous 30 days: no % change is scored.
 MIN_USAGE_BASELINE = 5
 
+# Health score v2: where a CSM has assessed the account in Salesforce, that assessment
+# IS the score (notebooks/CustomerHealthScore.py STEP 3.6). The signal factors are still
+# shown next to it, as early-warning flags that don't count. Keep in step with the notebook.
+CSM_STATUS_SCORE = {"GREEN": 85, "AMBER": 55, "RED": 25}
+CSM_TREND_ADJUST = {"Improving": 10, "Static": 0, "Declining": -10}
+CSM_STATUS_CATEGORY = {"GREEN": "Good", "AMBER": "At Risk", "RED": "Critical"}
+CSM_TREND_ARROW = {"Improving": "▲", "Static": "→", "Declining": "▼"}
+CSM_STATUS_ICON = {"GREEN": "🟢", "AMBER": "🟠", "RED": "🔴"}
+CSM_STALE_DAYS = 90  # older assessments are labelled stale (the status still counts)
+
 # fct_contracts as the app should read it. Query this, not FCT_CONTRACTS_TABLE.
 # - ACCOUNT_ID: some Finance-app rows arrive without a Salesforce ID, so fall back
 #   to an exact, unambiguous account-name match in dim_customers.
@@ -969,6 +979,112 @@ class DatabricksService:
             scoring_version="rule-based-v1.4"
         )
 
+    def _load_csm_assessments(self, conn, account_ids: Optional[List[str]] = None) -> dict:
+        """
+        CSM assessments (Salesforce) in the latest health snapshot.
+
+        Returns dict[account_id -> {"status", "trend", "source", "assessed_at", "assessed_by",
+        "likely_renewal_pct"}] for accounts scored from an assessment. Returns {} when there
+        are none, or before the notebook has written the v2 columns.
+        """
+        HEALTH_SCORES_TABLE = "silver.silver_layer.account_health_scores_history"
+        result: dict = {}
+        if conn is None:
+            return result
+        id_filter = ""
+        if account_ids is not None:
+            ids = [a for a in account_ids if a]
+            if not ids:
+                return result
+            id_filter = "AND account_id IN (" + ", ".join(f"'{self._sql_escape(a)}'" for a in ids) + ")"
+        query = f"""
+            SELECT account_id, csm_status, csm_trend, csm_source,
+                   csm_assessed_at, csm_assessed_by, likely_renewal_pct
+            FROM {HEALTH_SCORES_TABLE}
+            WHERE score_date = (SELECT MAX(score_date) FROM {HEALTH_SCORES_TABLE})
+              AND score_source = 'csm'
+              {id_filter}
+        """
+        try:
+            cursor = conn.cursor()
+            cursor.execute(query)
+            rows = cursor.fetchall()
+            cursor.close()
+        except Exception as e:
+            logger.warning(f"_load_csm_assessments error (v2 columns missing?): {e}")
+            return result
+        for row in rows:
+            if row[0] and row[1]:
+                result[row[0]] = {
+                    "status": row[1],
+                    "trend": row[2] or "Static",
+                    "source": row[3],
+                    "assessed_at": row[4],
+                    "assessed_by": row[5],
+                    "likely_renewal_pct": row[6],
+                }
+        return result
+
+    @staticmethod
+    def _apply_csm_assessment(detail: HealthScoreDetail, csm: dict) -> HealthScoreDetail:
+        """
+        Score an account from its CSM assessment (health score v2).
+
+        The assessment sets the score and category. The signal factors stay in the list,
+        renamed "(flag)", as early-warning flags that are not part of the score.
+        """
+        status = (csm.get("status") or "").upper()
+        if status not in CSM_STATUS_SCORE:
+            return detail
+        trend = csm.get("trend") if csm.get("trend") in CSM_TREND_ADJUST else "Static"
+        score = CSM_STATUS_SCORE[status] + CSM_TREND_ADJUST[trend]
+        category = {
+            "Good": HealthScore.GOOD,
+            "At Risk": HealthScore.AT_RISK,
+            "Critical": HealthScore.CRITICAL,
+        }[CSM_STATUS_CATEGORY[status]]
+
+        parts = [f"{status} {CSM_TREND_ARROW[trend]} {trend}"]
+        if csm.get("source") == "renewal_picklist":
+            parts.append("from the Renewal Good/Bad field")
+        elif csm.get("source") == "accelerate_picklist":
+            parts.append("from the Accelerate Good/Bad field")
+        assessed_at = csm.get("assessed_at")
+        if assessed_at:
+            assessed_day = assessed_at.date() if isinstance(assessed_at, datetime) else assessed_at
+            by = csm.get("assessed_by")
+            parts.append(f"updated {assessed_day.strftime('%d %b %Y')}" + (f" by {by}" if by else ""))
+            age_days = (date.today() - assessed_day).days
+            if age_days > CSM_STALE_DAYS:
+                parts.append(f"stale ({age_days} days old)")
+        if csm.get("likely_renewal_pct") is not None:
+            parts.append(f"likely renewal {int(csm['likely_renewal_pct'])}%")
+
+        factors = [HealthScoreFactor(
+            name="CSM Assessment (Salesforce)",
+            points=0 if status == "GREEN" else 100 - score,
+            max_points=100,
+            detail=" · ".join(parts),
+            icon=CSM_STATUS_ICON[status],
+        )]
+        for f in detail.factors or []:
+            factors.append(HealthScoreFactor(
+                name=f"{f.name} (flag)",
+                points=f.points,
+                max_points=f.max_points,
+                detail=f"Not scored: {f.detail}",
+                icon=f.icon,
+            ))
+        return HealthScoreDetail(
+            score=score,
+            category=category,
+            factors=factors,
+            has_pendo=detail.has_pendo,
+            has_freshdesk=detail.has_freshdesk,
+            has_gong=detail.has_gong,
+            scoring_version="csm-v2 (Salesforce)",
+        )
+
     def _get_precomputed_health_scores(self, conn) -> dict:
         """
         Fetch pre-computed health scores from daily snapshot table.
@@ -1061,7 +1177,13 @@ class DatabricksService:
                     scoring_version="precomputed-v1.0"
                 )
             
-            logger.info(f"Loaded {len(result)} pre-computed health scores")
+            # Health score v2: accounts with a CSM assessment are scored from it
+            csm_assessments = self._load_csm_assessments(conn)
+            for aid, csm in csm_assessments.items():
+                if aid in result:
+                    result[aid] = self._apply_csm_assessment(result[aid], csm)
+
+            logger.info(f"Loaded {len(result)} pre-computed health scores ({len(csm_assessments)} from CSM assessments)")
             return result
             
         except Exception as e:
@@ -1573,6 +1695,19 @@ class DatabricksService:
     @staticmethod
     def _explain_health_movement(prev: dict, curr: dict) -> str:
         """Generate a deterministic explanation of why an account's health category changed."""
+        # Health score v2: accounts scored from a CSM assessment in Salesforce
+        prev_csm = prev.get("score_source") == "csm"
+        curr_csm = curr.get("score_source") == "csm"
+        if prev_csm or curr_csm:
+            def _csm_label(row):
+                trend = row.get("csm_trend") or "Static"
+                return f"{row.get('csm_status')} {CSM_TREND_ARROW.get(trend, '→')} {trend}"
+            if prev_csm and curr_csm:
+                return f"CSM assessment changed in Salesforce: {_csm_label(prev)} → {_csm_label(curr)}"
+            if curr_csm:
+                return f"Now scored from the CSM assessment in Salesforce: {_csm_label(curr)}"
+            return "CSM assessment removed in Salesforce; scored from renewal, usage, support and Gong signals again"
+
         reasons = []
 
         def _renewal_deduction(rd):
@@ -1677,7 +1812,8 @@ class DatabricksService:
                     SELECT h.score_date, h.account_id, h.account_name,
                            h.health_score, h.health_category,
                            h.renewal_days, h.current_visitors, h.previous_visitors,
-                           h.open_critical, h.open_high, h.has_pendo, h.has_freshdesk
+                           h.open_critical, h.open_high, h.has_pendo, h.has_freshdesk,
+                           h.score_source, h.csm_status, h.csm_trend
                     FROM {HEALTH_TABLE} h
                     {type_join}
                     WHERE h.score_date >= DATE_SUB(CURRENT_DATE(), {int(days) + 1})
@@ -1704,6 +1840,9 @@ class DatabricksService:
                         "open_high": int(row[9]) if row[9] is not None else 0,
                         "has_pendo": bool(row[10]) if row[10] is not None else False,
                         "has_freshdesk": bool(row[11]) if row[11] is not None else False,
+                        "score_source": row[12] or "auto",
+                        "csm_status": row[13],
+                        "csm_trend": row[14],
                     }
 
                 sorted_dates = sorted(by_date.keys())
@@ -3233,7 +3372,7 @@ class DatabricksService:
             gong_activity = self._fetch_gong_activity(account_id) if account_id else None
 
             # Calculate full health score detail
-            return self.calculate_health_score_detail(
+            detail = self.calculate_health_score_detail(
                 account_name=account_name,
                 renewal_days=renewal_days,
                 pendo_data=pendo_data,
@@ -3241,6 +3380,10 @@ class DatabricksService:
                 account_id=account_id,
                 gong_data=gong_activity,
             )
+
+            # Health score v2: a CSM assessment in Salesforce replaces the signal score
+            csm = self._load_csm_assessments(conn, [account_id]).get(account_id) if account_id else None
+            return self._apply_csm_assessment(detail, csm) if csm else detail
 
     def get_account_by_id(self, account_id: str) -> Optional[AccountDetail]:
         """Get detailed account information."""

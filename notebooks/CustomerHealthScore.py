@@ -240,6 +240,69 @@ gong_df = spark.sql(f"""
 print(f"Gong sentiment data loaded: {gong_df.count()} accounts with tracker signals")
 
 # ═══════════════════════════════════════════════════════════════
+# STEP 3.6: CSM assessment from Salesforce (health score v2)
+# CSMs record account health in the Salesforce Account "Customer Health" section
+# (synced by Fivetran into workspace.salesforce.account). Where an assessment
+# exists it IS the score; accounts without one keep the signal formula below.
+# Which assessment counts, first match wins:
+#   1. STATUS line in reason_for_renewal_health_c, e.g. "STATUS: RED ▼ Declining"
+#   2. renewal_health_relationship_c picklist:    Good → GREEN, Bad → AMBER
+#   3. accelerate_health_relationship_c picklist: Good → GREEN, Bad → AMBER
+# "Bad" maps to AMBER, not RED: where a STATUS line exists, Bad covers AMBER and RED alike.
+# Score (category) for Improving / Static / Declining:
+#   GREEN 95 / 85 / 75 (Good) · AMBER 65 / 55 / 45 (At Risk) · RED 35 / 25 / 15 (Critical)
+# The signal score is still computed and stored as auto_score.
+# Design: docs/health-score-v2-salesforce.md
+# ═══════════════════════════════════════════════════════════════
+
+csm_df = spark.sql(r"""
+    WITH sf AS (
+        SELECT
+            id AS account_id,
+            NULLIF(UPPER(REGEXP_EXTRACT(reason_for_renewal_health_c,
+                   '(?i)STATUS\\s*:\\s*(RED|AMBER|GREEN)', 1)), '')             AS line_rag,
+            REGEXP_EXTRACT(reason_for_renewal_health_c,
+                   '(?i)STATUS\\s*:\\s*(?:RED|AMBER|GREEN)([^\\r\\n]*)', 1)     AS line_rest,
+            LOWER(TRIM(renewal_health_relationship_c))                          AS renewal_rel,
+            LOWER(TRIM(accelerate_health_relationship_c))                       AS accel_rel,
+            account_health_last_updated_c                                       AS csm_assessed_at,
+            account_health_updated_by_c                                         AS csm_assessed_by,
+            likely_accelerate_renewal_c                                         AS likely_renewal_pct
+        FROM workspace.salesforce.account
+        WHERE COALESCE(is_deleted, false) = false
+          AND COALESCE(_fivetran_deleted, false) = false
+    ),
+    resolved AS (
+        SELECT
+            account_id,
+            CASE WHEN line_rag IS NOT NULL      THEN line_rag
+                 WHEN renewal_rel = 'good'      THEN 'GREEN'
+                 WHEN renewal_rel = 'bad'       THEN 'AMBER'
+                 WHEN accel_rel = 'good'        THEN 'GREEN'
+                 WHEN accel_rel = 'bad'         THEN 'AMBER' END                AS csm_status,
+            CASE WHEN line_rag IS NULL                              THEN 'Static'
+                 WHEN line_rest RLIKE '(?i)(▲|↑|improv)'            THEN 'Improving'
+                 WHEN line_rest RLIKE '(?i)(▼|↓|declin)'            THEN 'Declining'
+                 ELSE 'Static' END                                              AS csm_trend,
+            CASE WHEN line_rag IS NOT NULL                  THEN 'status_line'
+                 WHEN renewal_rel IN ('good', 'bad')        THEN 'renewal_picklist'
+                 WHEN accel_rel IN ('good', 'bad')          THEN 'accelerate_picklist' END AS csm_source,
+            csm_assessed_at, csm_assessed_by, likely_renewal_pct
+        FROM sf
+    )
+    SELECT
+        account_id, csm_status, csm_trend, csm_source,
+        csm_assessed_at, csm_assessed_by, likely_renewal_pct,
+        CASE csm_status WHEN 'GREEN' THEN 85 WHEN 'AMBER' THEN 55 ELSE 25 END
+          + CASE csm_trend WHEN 'Improving' THEN 10 WHEN 'Declining' THEN -10 ELSE 0 END AS csm_score,
+        CASE csm_status WHEN 'GREEN' THEN 'Good' WHEN 'AMBER' THEN 'At Risk' ELSE 'Critical' END AS csm_category
+    FROM resolved
+    WHERE csm_status IS NOT NULL
+""")
+
+print(f"CSM assessments loaded: {csm_df.count()} Salesforce accounts")
+
+# ═══════════════════════════════════════════════════════════════
 # STEP 4: Join all data (including ARR materiality and Gong)
 # ═══════════════════════════════════════════════════════════════
 
@@ -416,6 +479,22 @@ health_df = health_df.withColumn(
     get_health_category(F.col("health_score"))
 )
 
+# ═══════════════════════════════════════════════════════════════
+# STEP 5b: The CSM assessment (STEP 3.6) replaces the signal score where one exists.
+# Signals stay in their columns as early-warning flags; auto_score keeps the formula result.
+# ═══════════════════════════════════════════════════════════════
+
+health_df = health_df \
+    .join(csm_df, "account_id", "left") \
+    .withColumn("auto_score", F.col("health_score")) \
+    .withColumn("score_source",
+                F.when(F.col("csm_status").isNotNull(), F.lit("csm")).otherwise(F.lit("auto"))) \
+    .withColumn("health_score", F.coalesce(F.col("csm_score"), F.col("health_score"))) \
+    .withColumn("health_category", F.coalesce(F.col("csm_category"), F.col("health_category")))
+
+print("\n🧭 Score source (csm = Salesforce assessment, auto = signal formula):")
+health_df.groupBy("score_source", "health_category").count().orderBy("score_source", "health_category").show()
+
 # Debug: Show Anglian Water to verify materiality effect
 print("\n🔍 Debug - Anglian Water health score (with materiality):")
 health_df.filter(F.col("account_name").like("%Anglian%")).show(truncate=False)
@@ -447,6 +526,15 @@ final_df = health_df.select(
     "risk_signal_calls",
     "engagement_signal_calls",
     "has_gong",
+    # Health score v2 (STEP 3.6 / 5b)
+    "score_source",
+    "auto_score",
+    "csm_status",
+    "csm_trend",
+    "csm_source",
+    "csm_assessed_at",
+    "csm_assessed_by",
+    "likely_renewal_pct",
 ).withColumn("score_date", F.current_date()) \
  .withColumn("computed_at", F.current_timestamp())
 
