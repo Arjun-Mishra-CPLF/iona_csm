@@ -300,7 +300,7 @@ async def generate_qbr(
     
     Returns a downloadable PowerPoint or PDF file containing:
     - Executive summary
-    - Product usage analysis (Pendo)
+    - Product usage analysis (Sumo Logic)
     - Support analysis (Freshdesk)
     - Health score breakdown
     - Recommendations
@@ -360,16 +360,20 @@ async def generate_qbr(
         usage_data = {}
         if account_full.usage_analysis:
             ua = account_full.usage_analysis
+            # Usage comes from Sumo Logic (see DatabricksService._fetch_usage); the
+            # pendo_* keys are the names qbr_generator reads.
+            us = ua.pendo_summary
+            minutes_prev = us.total_minutes_previous if us else 0
             usage_data = {
                 "has_pendo_data": ua.has_pendo_data,
                 "pendo_summary": {
-                    "current_active_visitors": ua.pendo_summary.current_active_visitors if ua.pendo_summary else 0,
-                    "visitors_change_pct": ua.pendo_summary.visitors_change_pct if ua.pendo_summary else 0,
-                    "current_minutes": ua.pendo_summary.current_minutes if ua.pendo_summary else 0,
-                    "minutes_change_pct": ua.pendo_summary.minutes_change_pct if ua.pendo_summary else 0,
-                    "current_events": ua.pendo_summary.current_events if ua.pendo_summary else 0,
-                    "events_change_pct": ua.pendo_summary.events_change_pct if ua.pendo_summary else 0,
-                } if ua.pendo_summary else {},
+                    "current_active_visitors": us.traffic_current,
+                    "visitors_change_pct": us.traffic_change_pct,
+                    "current_minutes": us.total_minutes_current,
+                    "minutes_change_pct": round((us.total_minutes_current - minutes_prev) / minutes_prev * 100, 1) if minutes_prev else 0,
+                    "current_events": us.sessions_current,
+                    "events_change_pct": us.sessions_change_pct,
+                } if us else {},
                 "pendo_features": {
                     "top_items": [
                         {"feature_name": f.get("name", ""), "count_clicks": f.get("clicks", 0)}

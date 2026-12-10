@@ -454,7 +454,7 @@ function HealthBadgeWithSignal({
                     healthScoreDetail?.has_pendo ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-500'
                   )}>
                     <span className={clsx('w-1.5 h-1.5 rounded-full', healthScoreDetail?.has_pendo ? 'bg-emerald-500' : 'bg-slate-400')} />
-                    Pendo
+                    Sumo Logic
                   </div>
                   <div className={clsx(
                     'flex items-center gap-1.5 text-xs px-2 py-1 rounded-md',

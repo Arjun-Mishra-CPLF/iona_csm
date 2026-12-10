@@ -44,7 +44,7 @@ const VISITOR_METRICS: { key: VisitorMetric; label: string; unit?: string; color
   { key: 'unique_visitors', label: 'Unique Visitors', color: 'text-blue-600', lineColor: '#3b82f6', fillColor: 'rgba(59,130,246,0.1)' },
   { key: 'sum_minutes', label: 'Time Spent', unit: 'min', color: 'text-violet-600', lineColor: '#7c3aed', fillColor: 'rgba(124,58,237,0.1)' },
   { key: 'pages_viewed', label: 'Pages Viewed', color: 'text-amber-600', lineColor: '#d97706', fillColor: 'rgba(217,119,6,0.1)' },
-  { key: 'features_clicked', label: 'Features Clicked', color: 'text-rose-600', lineColor: '#e11d48', fillColor: 'rgba(225,29,72,0.1)' },
+  { key: 'features_clicked', label: 'Feature Uses', color: 'text-rose-600', lineColor: '#e11d48', fillColor: 'rgba(225,29,72,0.1)' },
 ]
 
 /* ── Helpers ── */
@@ -406,7 +406,7 @@ export function UsageTrendWidget({ data, isLoading, onHide, collapsed, onCollaps
         data={featureChart}
         lineColor="#e11d48"
         fillColor="rgba(225,29,72,0.08)"
-        yLabel="Clicks"
+        yLabel="Uses"
       />
       {data?.pendo_features?.top_items && (
         <TopItemsList items={data.pendo_features.top_items} valueKey="clicks" label="Features" />
@@ -504,7 +504,7 @@ export function UsageTrendWidget({ data, isLoading, onHide, collapsed, onCollaps
 
   return (
     <BaseWidget
-      title="Product Usage — Pendo"
+      title="Product Usage — Sumo Logic"
       icon={<BarChart3 className="w-4 h-4" />}
       isLoading={isLoading}
       onHide={onHide}
@@ -522,12 +522,12 @@ export function UsageTrendWidget({ data, isLoading, onHide, collapsed, onCollaps
                 <div className="flex-1 min-w-0">
                   <h4 className="text-sm font-bold text-slate-800 mb-1">No Product Usage Data Available</h4>
                   <p className="text-xs text-slate-500 leading-relaxed mb-3">
-                    This account does not have Pendo usage tracking linked. This could be due to:
+                    No Sumo Logic usage data is linked to this account. This could be due to:
                   </p>
                   <ul className="space-y-1.5 text-xs text-slate-500 mb-4">
                     <li className="flex items-start gap-2">
                       <span className="w-1 h-1 rounded-full bg-slate-400 mt-1.5 flex-shrink-0" />
-                      <span><span className="font-medium text-slate-600">On-premise deployment</span> — The customer may be running an on-prem instance that does not send telemetry to Pendo.</span>
+                      <span><span className="font-medium text-slate-600">On-premise deployment</span> — The customer may be running an on-prem instance that does not send logs to Sumo Logic.</span>
                     </li>
                     <li className="flex items-start gap-2">
                       <span className="w-1 h-1 rounded-full bg-slate-400 mt-1.5 flex-shrink-0" />
@@ -535,7 +535,7 @@ export function UsageTrendWidget({ data, isLoading, onHide, collapsed, onCollaps
                     </li>
                     <li className="flex items-start gap-2">
                       <span className="w-1 h-1 rounded-full bg-slate-400 mt-1.5 flex-shrink-0" />
-                      <span><span className="font-medium text-slate-600">Account not mapped</span> — The Pendo account may not yet be linked to this customer record in our system.</span>
+                      <span><span className="font-medium text-slate-600">Account not mapped</span> — The Sumo Logic collector may not yet be mapped to this customer record in our system.</span>
                     </li>
                   </ul>
                   <p className="text-[11px] text-slate-400">
@@ -636,9 +636,9 @@ export function UsageTrendWidget({ data, isLoading, onHide, collapsed, onCollaps
               {/* Footer */}
               <div className="flex items-center justify-between pt-2 border-t border-slate-100">
                 <span className="text-[9px] text-slate-400">
-                  {data.pendo_summary?.total_data_days || 0} days · {data.pendo_summary?.pendo_account_ids?.length || 0} Pendo account(s)
+                  {data.pendo_summary?.total_data_days || 0} days · {data.pendo_summary?.pendo_account_ids?.length || 0} Sumo source(s)
                 </span>
-                <span className="text-[9px] text-slate-400">Source: Pendo</span>
+                <span className="text-[9px] text-slate-400">Source: Sumo Logic</span>
               </div>
             </>
           )}

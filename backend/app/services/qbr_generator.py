@@ -15,6 +15,23 @@ from fpdf import FPDF
 
 logger = logging.getLogger(__name__)
 
+# The PDF uses fpdf's built-in fonts, which print Latin-1 only: map the symbols QBR text
+# carries (health-factor arrows, bullets, dashes, €) and drop the rest (emoji).
+_PDF_CHARS = str.maketrans({
+    "↓": "down ", "↑": "up ", "→": "->", "▼": "v", "▲": "^", "•": "-", "—": "-", "–": "-",
+    "‘": "'", "’": "'", "“": '"', "”": '"', "…": "...", "✓": "OK", "✗": "x", "€": "EUR ",
+    "≥": ">=", "≤": "<=",
+})
+
+
+class _QBRPDF(FPDF):
+    """FPDF that turns text the core fonts can't print into plain Latin-1."""
+
+    def normalize_text(self, text):
+        if not getattr(self, "is_ttf_font", False):
+            text = text.translate(_PDF_CHARS).encode("latin-1", "ignore").decode("latin-1")
+        return super().normalize_text(text)
+
 
 class QBRGenerator:
     """Generate QBR documents in PowerPoint or PDF format."""
@@ -33,7 +50,7 @@ class QBRGenerator:
         Args:
             account_data: Account details (name, industry, csm, ae, arr, renewals)
             support_data: Freshdesk support analysis
-            usage_data: Pendo usage analysis
+            usage_data: Product usage (Sumo Logic)
             health_data: Health score breakdown
         """
         self.account = account_data
@@ -219,11 +236,11 @@ class QBRGenerator:
             p.font.color.rgb = self.SECONDARY_COLOR
     
     def _add_usage_overview_slide(self, prs: Presentation):
-        """Add Pendo usage overview slide."""
+        """Add product usage overview slide (Sumo Logic)."""
         blank_layout = prs.slide_layouts[6]
         slide = prs.slides.add_slide(blank_layout)
         
-        self._add_slide_title(slide, "Product Usage — Pendo")
+        self._add_slide_title(slide, "Product Usage — Sumo Logic")
         
         pendo_summary = self.usage.get("pendo_summary", {})
         has_pendo = self.usage.get("has_pendo_data", False)
@@ -232,7 +249,7 @@ class QBRGenerator:
             no_data_box = slide.shapes.add_textbox(Inches(0.5), Inches(3), Inches(12), Inches(1))
             tf = no_data_box.text_frame
             p = tf.paragraphs[0]
-            p.text = "No Pendo integration for this account"
+            p.text = "No Sumo Logic usage data for this account"
             p.font.size = Pt(24)
             p.font.color.rgb = RGBColor(0x94, 0xA3, 0xB8)
             p.alignment = PP_ALIGN.CENTER
@@ -247,11 +264,11 @@ class QBRGenerator:
             ("Time Spent", 
              f"{int(pendo_summary.get('current_minutes', 0))}m",
              pendo_summary.get("minutes_change_pct", 0),
-             "Total minutes"),
-            ("Events", 
+             "Active minutes"),
+            ("Sessions", 
              int(pendo_summary.get("current_events", 0)),
              pendo_summary.get("events_change_pct", 0),
-             "Interactions"),
+             "Last 30 days"),
         ]
         
         for i, (label, value, change, subtitle) in enumerate(metrics):
@@ -469,7 +486,7 @@ class QBRGenerator:
         p = tf.paragraphs[0]
         pendo_status = "✓ Connected" if has_pendo else "✗ Not connected"
         freshdesk_status = "✓ Connected" if has_freshdesk else "✗ Not connected"
-        p.text = f"Data Sources:  Pendo: {pendo_status}  |  Freshdesk: {freshdesk_status}"
+        p.text = f"Data Sources:  Sumo Logic: {pendo_status}  |  Freshdesk: {freshdesk_status}"
         p.font.size = Pt(11)
         p.font.color.rgb = RGBColor(0x94, 0xA3, 0xB8)
     
@@ -495,9 +512,9 @@ class QBRGenerator:
             elif points >= 10 and "Renewal" in name:
                 recommendations.append("🟡 Priority: Begin renewal planning process")
             
-            if points >= 25 and "Pendo" in name:
+            if points >= 25 and "Usage" in name:
                 recommendations.append("🔴 Critical: Investigate product usage decline - schedule check-in call")
-            elif points >= 10 and "Pendo" in name:
+            elif points >= 10 and "Usage" in name:
                 recommendations.append("🟡 Monitor: Track usage trends over next 30 days")
             
             if points >= 15 and "Freshdesk" in name:
@@ -557,7 +574,7 @@ class QBRGenerator:
     
     def generate_pdf(self) -> bytes:
         """Generate PDF document."""
-        pdf = FPDF()
+        pdf = _QBRPDF()
         pdf.set_auto_page_break(auto=True, margin=15)
         
         # Add pages
@@ -568,7 +585,7 @@ class QBRGenerator:
         self._add_pdf_health_page(pdf)
         self._add_pdf_recommendations_page(pdf)
         
-        return pdf.output()
+        return bytes(pdf.output())  # fpdf2 returns a bytearray; Response needs bytes
     
     def _add_pdf_title_page(self, pdf: FPDF):
         """Add PDF title page."""
@@ -635,7 +652,7 @@ class QBRGenerator:
         pdf.set_text_color(30, 41, 59)
         
         pdf.set_font('Helvetica', 'B', 20)
-        pdf.cell(0, 15, 'Product Usage - Pendo', ln=True)
+        pdf.cell(0, 15, 'Product Usage - Sumo Logic', ln=True)
         pdf.set_draw_color(15, 118, 110)
         pdf.line(10, pdf.get_y(), 60, pdf.get_y())
         pdf.ln(10)
@@ -646,7 +663,7 @@ class QBRGenerator:
         if not has_pendo:
             pdf.set_font('Helvetica', 'I', 14)
             pdf.set_text_color(148, 163, 184)
-            pdf.cell(0, 20, 'No Pendo integration for this account', align='C')
+            pdf.cell(0, 20, 'No Sumo Logic usage data for this account', align='C')
             return
         
         pdf.set_font('Helvetica', '', 12)
@@ -654,7 +671,7 @@ class QBRGenerator:
         metrics = [
             ("Active Users (30d)", int(pendo_summary.get("current_active_visitors", 0)), pendo_summary.get("visitors_change_pct", 0)),
             ("Time Spent (minutes)", int(pendo_summary.get("current_minutes", 0)), pendo_summary.get("minutes_change_pct", 0)),
-            ("Events", int(pendo_summary.get("current_events", 0)), pendo_summary.get("events_change_pct", 0)),
+            ("Sessions", int(pendo_summary.get("current_events", 0)), pendo_summary.get("events_change_pct", 0)),
         ]
         
         for label, value, change in metrics:
@@ -755,9 +772,9 @@ class QBRGenerator:
             elif points >= 10 and "Renewal" in name:
                 recommendations.append("Priority: Begin renewal planning process")
             
-            if points >= 25 and "Pendo" in name:
+            if points >= 25 and "Usage" in name:
                 recommendations.append("Critical: Investigate product usage decline")
-            elif points >= 10 and "Pendo" in name:
+            elif points >= 10 and "Usage" in name:
                 recommendations.append("Monitor: Track usage trends over next 30 days")
             
             if points >= 15 and "Freshdesk" in name:

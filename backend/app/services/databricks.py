@@ -208,6 +208,13 @@ SUMO_EVENTS_TABLE = "silver.silver_layer.sumo_master_enriched"
 SUMO_SERVICE_USER_RE = "(^|[._-])(api|svc|service|integration|apppool|system|admin|monitor|probe|scheduler|batch|sumo)([._-]|$)"
 # Fewer distinct users than this in the previous 30 days: no % change is scored.
 MIN_USAGE_BASELINE = 5
+# /api/<area>/ calls every page makes (permissions, navigation, settings, lookups):
+# not product features, so the usage widget leaves them out of "Features".
+SUMO_PLUMBING_CONTROLLERS = (
+    "administration", "permission", "user", "navigation", "adminvariable", "link",
+    "userpreference", "parametersettings", "pageactions", "notifications", "unit",
+    "loginsecuritysetting", "fiscalparameter",
+)
 
 # Health score v2: where a CSM has assessed the account in Salesforce, that assessment
 # IS the score (notebooks/CustomerHealthScore.py STEP 3.6). The signal factors are still
@@ -2087,234 +2094,6 @@ class DatabricksService:
             # Return zeros on error
             return 0, 0, 0
 
-    def _get_health_scores_sql(
-        self, 
-        conn, 
-        account_type: Optional[str] = None,
-        owner_filter: Optional[str] = None,
-        search: Optional[str] = None,
-    ) -> dict:
-        """
-        Get health scores for ALL accounts using a single fast SQL query.
-        Returns dict[account_id -> {score, category, renewal_days, has_freshdesk_issues}]
-        
-        This is MUCH faster than calculating in Python for each account.
-        Uses the same scoring logic as calculate_health_score_detail but in SQL.
-        """
-        FCT_TABLE = FCT_CONTRACTS_SOURCE
-        PENDO_ACCOUNTS = "silver.silver_layer.dim_pendo_account_customers"
-        PENDO_ACCOUNT_DAILY = "silver.silver_layer.fct_pendo_account_daily_metrics"
-        
-        result = {}
-        
-        try:
-            cursor = conn.cursor()
-            
-            # Build filter conditions
-            where_conditions = [
-                "c._fivetran_deleted = false",
-                "COALESCE(c.account_type, '') != 'Churn'"
-            ]
-            
-            if account_type:
-                safe_type = self._sql_escape(account_type)
-                where_conditions.append(f"c.account_type = '{safe_type}'")
-            
-            if owner_filter:
-                safe_owner = self._sql_escape(owner_filter)
-                where_conditions.append(f"csm_user.name = '{safe_owner}'")
-            
-            if search:
-                safe_search = self._sql_escape(search)
-                where_conditions.append(f"LOWER(c.account) LIKE LOWER('%{safe_search}%')")
-            
-            # Exclude fully churned accounts
-            where_conditions.append(f"""
-                c.account_id NOT IN (
-                    SELECT fc.account_id
-                    FROM {FCT_TABLE} fc
-                    WHERE fc.account_id IS NOT NULL
-                    GROUP BY fc.account_id
-                    HAVING COUNT(*) = SUM(
-                        CASE WHEN fc.renewal_not_yet_contracted = 'Y'
-                              AND fc.is_churned
-                        THEN 1 ELSE 0 END
-                    )
-                )
-            """)
-            
-            where_clause = " AND ".join(where_conditions)
-            
-            # Single comprehensive SQL query for health scores
-            query = f"""
-                WITH account_base AS (
-                    SELECT 
-                        c.account_id,
-                        c.account as name,
-                        c.industry,
-                        csm_user.name AS csm_name,
-                        c.parent_id,
-                        c.parent_name,
-                        c.account_executive
-                    FROM {DIM_CUSTOMERS_TABLE} c
-                    LEFT JOIN {DIM_USERS_TABLE} csm_user ON c.csm_c = csm_user.id
-                    WHERE {where_clause}
-                ),
-                account_renewal AS (
-                    SELECT 
-                        ab.account_id,
-                        ab.name,
-                        ab.industry,
-                        ab.csm_name,
-                        ab.parent_id,
-                        ab.parent_name,
-                        ab.account_executive,
-                        MIN(
-                            CASE 
-                                WHEN fct.RENEWAL_NOT_YET_CONTRACTED = 'Y' 
-                                    AND fct.revenue_type_key NOT IN {EXCLUDED_REVENUE_TYPES_SQL}
-                                    AND NOT fct.is_churned
-                                    AND fct.contract_end_date > CURRENT_DATE()
-                                THEN DATEDIFF(fct.contract_end_date, CURRENT_DATE())
-                                ELSE 9999
-                            END
-                        ) as renewal_days,
-                        MIN(fct.contract_end_date) as renewal_date
-                    FROM account_base ab
-                    LEFT JOIN {FCT_TABLE} fct ON ab.account_id = fct.account_id
-                        AND fct.RENEWAL_NOT_YET_CONTRACTED = 'Y'
-                        AND fct.revenue_type_key NOT IN {EXCLUDED_REVENUE_TYPES_SQL}
-                        AND NOT fct.is_churned
-                        AND fct.contract_end_date > CURRENT_DATE()
-                    GROUP BY ab.account_id, ab.name, ab.industry, ab.csm_name, ab.parent_id, ab.parent_name, ab.account_executive
-                ),
-                account_tickets AS (
-                    SELECT 
-                        LOWER(TRIM(fc.name)) as account_name_lower,
-                        SUM(CASE WHEN t.label_for_customer NOT IN ('Closed', 'Resolved') AND t.priority = 'Urgent' THEN 1 ELSE 0 END) as critical_tickets,
-                        SUM(CASE WHEN t.label_for_customer NOT IN ('Closed', 'Resolved') AND t.priority = 'High' THEN 1 ELSE 0 END) as high_tickets,
-                        COUNT(CASE WHEN t.label_for_customer NOT IN ('Closed', 'Resolved') THEN 1 END) as open_tickets
-                    FROM {DIM_FRESHDESK_CUSTOMERS_TABLE} fc
-                    LEFT JOIN {FCT_FRESHDESK_TICKETS_TABLE} t ON t.company_id = fc.id
-                    WHERE fc._fivetran_deleted = false
-                    GROUP BY LOWER(TRIM(fc.name))
-                ),
-                account_pendo AS (
-                    SELECT 
-                        LOWER(TRIM(pc.name)) as account_name_lower,
-                        SUM(CASE WHEN p.date_day >= DATE_SUB(CURRENT_DATE(), 30) THEN COALESCE(p.count_active_visitors, 0) ELSE 0 END) as current_visitors,
-                        SUM(CASE WHEN p.date_day >= DATE_SUB(CURRENT_DATE(), 60) AND p.date_day < DATE_SUB(CURRENT_DATE(), 30) THEN COALESCE(p.count_active_visitors, 0) ELSE 0 END) as previous_visitors
-                    FROM {PENDO_ACCOUNTS} pc
-                    LEFT JOIN {PENDO_ACCOUNT_DAILY} p ON p.account_id = pc.id AND p.date_day >= DATE_SUB(CURRENT_DATE(), 60)
-                    GROUP BY LOWER(TRIM(pc.name))
-                ),
-                health_calc AS (
-                    SELECT 
-                        ar.*,
-                        COALESCE(at.critical_tickets, 0) as critical_tickets,
-                        COALESCE(at.high_tickets, 0) as high_tickets,
-                        COALESCE(at.open_tickets, 0) as open_tickets,
-                        COALESCE(ap.current_visitors, 0) as pendo_current,
-                        COALESCE(ap.previous_visitors, 0) as pendo_previous,
-                        -- Renewal deduction (max 25)
-                        CASE 
-                            WHEN ar.renewal_days <= 30 THEN 25
-                            WHEN ar.renewal_days <= 60 THEN 18
-                            WHEN ar.renewal_days <= 90 THEN 12
-                            WHEN ar.renewal_days <= 180 THEN 5
-                            ELSE 0
-                        END as renewal_deduction,
-                        -- Pendo deduction (max 40)
-                        CASE
-                            WHEN ap.previous_visitors > 0 AND ap.current_visitors = 0 THEN 40
-                            WHEN ap.previous_visitors > 0 AND ((ap.current_visitors - ap.previous_visitors) * 100.0 / ap.previous_visitors) <= -50 THEN 35
-                            WHEN ap.previous_visitors > 0 AND ((ap.current_visitors - ap.previous_visitors) * 100.0 / ap.previous_visitors) <= -30 THEN 25
-                            WHEN ap.previous_visitors > 0 AND ((ap.current_visitors - ap.previous_visitors) * 100.0 / ap.previous_visitors) <= -10 THEN 12
-                            WHEN ap.current_visitors = 0 AND ap.previous_visitors = 0 AND ap.account_name_lower IS NOT NULL THEN 20
-                            ELSE 0
-                        END as pendo_deduction,
-                        -- Freshdesk deduction (max 35)
-                        LEAST(35,
-                            CASE WHEN COALESCE(at.critical_tickets, 0) > 0 THEN 20 ELSE 0 END
-                            + LEAST(10, COALESCE(at.high_tickets, 0) * 5)
-                        ) as freshdesk_deduction,
-                        -- Has data flags
-                        CASE WHEN ap.account_name_lower IS NOT NULL THEN true ELSE false END as has_pendo,
-                        CASE WHEN at.account_name_lower IS NOT NULL THEN true ELSE false END as has_freshdesk
-                    FROM account_renewal ar
-                    LEFT JOIN account_tickets at ON LOWER(TRIM(ar.name)) = at.account_name_lower
-                    LEFT JOIN account_pendo ap ON LOWER(TRIM(ar.name)) = ap.account_name_lower
-                )
-                SELECT 
-                    account_id,
-                    name,
-                    industry,
-                    csm_name,
-                    parent_id,
-                    parent_name,
-                    account_executive,
-                    renewal_days,
-                    renewal_date,
-                    critical_tickets,
-                    high_tickets,
-                    open_tickets,
-                    pendo_current,
-                    pendo_previous,
-                    has_pendo,
-                    has_freshdesk,
-                    renewal_deduction,
-                    pendo_deduction,
-                    freshdesk_deduction,
-                    (100 - renewal_deduction - pendo_deduction - freshdesk_deduction) as health_score,
-                    CASE 
-                        WHEN (100 - renewal_deduction - pendo_deduction - freshdesk_deduction) >= 70 THEN 'Good'
-                        WHEN (100 - renewal_deduction - pendo_deduction - freshdesk_deduction) >= 40 THEN 'At Risk'
-                        ELSE 'Critical'
-                    END as health_category
-                FROM health_calc
-                ORDER BY name ASC
-            """
-            
-            cursor.execute(query)
-            rows = cursor.fetchall()
-            cursor.close()
-            
-            for row in rows:
-                account_id = row[0]
-                if account_id:
-                    result[account_id] = {
-                        "account_id": account_id,
-                        "name": row[1],
-                        "industry": row[2],
-                        "csm_name": row[3],
-                        "parent_id": row[4],
-                        "parent_name": row[5],
-                        "account_executive": row[6],
-                        "renewal_days": int(row[7]) if row[7] is not None else 999,
-                        "renewal_date": row[8],
-                        "critical_tickets": int(row[9] or 0),
-                        "high_tickets": int(row[10] or 0),
-                        "open_tickets": int(row[11] or 0),
-                        "pendo_current": int(row[12] or 0),
-                        "pendo_previous": int(row[13] or 0),
-                        "has_pendo": bool(row[14]),
-                        "has_freshdesk": bool(row[15]),
-                        "renewal_deduction": int(row[16] or 0),
-                        "pendo_deduction": int(row[17] or 0),
-                        "freshdesk_deduction": int(row[18] or 0),
-                        "health_score": int(row[19]) if row[19] is not None else 100,
-                        "health_category": row[20] or "Good",
-                    }
-            
-            logger.info(f"SQL health scores returned for {len(result)} accounts")
-            return result
-            
-        except Exception as e:
-            logger.warning(f"Error getting SQL health scores: {e}")
-            import traceback
-            logger.warning(f"Traceback: {traceback.format_exc()}")
-            return result
-
     def get_metrics_summary(self, account_type: Optional[str] = None, renewal_period: int = 90) -> MetricsSummary:
         """Get dashboard KPI metrics from dim_customers + fct_contracts for renewals."""
         logger.info(f"get_metrics_summary called with account_type={account_type}, renewal_period={renewal_period}")
@@ -4049,386 +3828,299 @@ class DatabricksService:
             logger.error(f"_fetch_luminance_documents error: {e}")
             return []
 
-    def _fetch_pendo_usage(self, account_name: str) -> UsageAnalysis:
-        """Fetch Pendo product usage data for an account from all 4 tables."""
-        PENDO_ACCOUNTS = "silver.silver_layer.dim_pendo_account_customers"
-        PENDO_ACCOUNT_DAILY = "silver.silver_layer.fct_pendo_account_daily_metrics"
-        PENDO_FEATURE_DAILY = "silver.silver_layer.stg_pendo_feature_daily_metrics"
-        PENDO_VISITOR_DAILY = "silver.silver_layer.fct_pendo_visitor_daily_metrics"
-        PENDO_PAGE_DAILY = "silver.silver_layer.stg_pendo_page_daily_metrics"
-        logger.info(f"_fetch_pendo_usage: account_name={account_name}")
+    @staticmethod
+    def _usage_label(name: str) -> str:
+        """'ScenarioPlanning' -> 'Scenario Planning' (URL segment to a readable name)."""
+        return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name or "").strip()
 
-        try:
+    def _fetch_usage(self, account_id: str) -> UsageAnalysis:
+        """
+        Product usage for the Account Detail usage widget, from Sumo Logic.
+
+        Pendo was retired on 2026-10-07. Usage now comes from the IIS access logs Sumo
+        Logic collects from the customer's Production environment, matched on the
+        Salesforce account id, with the health score's user filter: real users only
+        (service / API names excluded) and whole days only.
+
+        - Active users: distinct users. Time spent: active user-minutes (minutes in which
+          the user made at least one request). Sessions: a new one starts after 30 minutes
+          without requests. New users: first request seen in the window (Sumo history
+          starts 2026-02-21).
+        - Pages: the /Pages/<name>/ part of the URL; views = user-minutes on that page.
+        - Features: the /api/<area>/ part of the URL, minus framework calls
+          (SUMO_PLUMBING_CONTROLLERS); uses = user-minutes in that area.
+
+        The response keeps its Pendo-era field names (pendo_summary, pendo_daily, ...) so
+        the built frontend keeps working unchanged.
+        """
+        if not account_id:
+            return self._empty_usage()
+
+        safe_id = self._sql_escape(account_id)
+        user_filter = f"""
+                s.resolved_account_id = '{safe_id}'
+                AND s.environment_guess = 'Production'
+                AND s.log_source = 'iis_access_log'
+                AND s.event_timestamp < CURRENT_DATE()
+                AND s.user IS NOT NULL AND s.user NOT IN ('', '-')
+                AND NOT REGEXP_EXTRACT(LOWER(s.user), '^([^@]*)', 1) RLIKE '{SUMO_SERVICE_USER_RE}'
+        """
+        plumbing = ", ".join(f"'{c}'" for c in SUMO_PLUMBING_CONTROLLERS)
+
+        # One pass over the last year: per day, per feature/day, per page/day, per user.
+        tab_query = f"""
+            WITH base AS (
+                SELECT
+                    LOWER(s.user) AS u,
+                    CAST(s.event_timestamp AS DATE) AS d,
+                    DATE_TRUNC('MINUTE', s.event_timestamp) AS m,
+                    NULLIF(REGEXP_EXTRACT(s.cs_uri_stem, '(?i)/Pages/([^/]+)/', 1), '') AS page,
+                    CASE WHEN LOWER(REGEXP_EXTRACT(s.cs_uri_stem, '(?i)/api/([^/]+)/', 1)) IN ({plumbing})
+                         THEN NULL
+                         ELSE NULLIF(REGEXP_EXTRACT(s.cs_uri_stem, '(?i)/api/([^/]+)/', 1), '') END AS feature
+                FROM {SUMO_EVENTS_TABLE} s
+                WHERE {user_filter}
+                  AND s.event_timestamp >= DATE_SUB(CURRENT_DATE(), 365)
+            )
+            SELECT 'day' AS kind, d, CAST(NULL AS STRING) AS name,
+                   COUNT(DISTINCT u) AS users,
+                   COUNT(DISTINCT u, m) AS minutes,
+                   COUNT(*) AS requests,
+                   COUNT(DISTINCT CASE WHEN page IS NOT NULL THEN CONCAT(u, '|', page, '|', CAST(m AS STRING)) END) AS page_views,
+                   COUNT(DISTINCT CASE WHEN feature IS NOT NULL THEN CONCAT(u, '|', feature, '|', CAST(m AS STRING)) END) AS feature_uses,
+                   COUNT(DISTINCT CASE WHEN page IS NOT NULL THEN u END) AS page_users,
+                   COUNT(DISTINCT CASE WHEN feature IS NOT NULL THEN u END) AS feature_users
+            FROM base GROUP BY d
+            UNION ALL
+            SELECT 'feature', d, feature, COUNT(DISTINCT u), NULL, NULL, NULL, COUNT(DISTINCT u, m), NULL, NULL
+            FROM base WHERE feature IS NOT NULL GROUP BY d, feature
+            UNION ALL
+            SELECT 'page', d, page, COUNT(DISTINCT u), NULL, NULL, COUNT(DISTINCT u, m), NULL, NULL, NULL
+            FROM base WHERE page IS NOT NULL GROUP BY d, page
+            UNION ALL
+            SELECT 'user', MAX(d), u, COUNT(DISTINCT d), COUNT(DISTINCT m), COUNT(*),
+                   COUNT(DISTINCT CASE WHEN page IS NOT NULL THEN CONCAT(page, '|', CAST(m AS STRING)) END),
+                   COUNT(DISTINCT CASE WHEN feature IS NOT NULL THEN CONCAT(feature, '|', CAST(m AS STRING)) END),
+                   NULL, NULL
+            FROM base GROUP BY u
+        """
+
+        # KPIs: last 30 whole days vs the 30 before (same windows as the health score).
+        kpi_query = f"""
+            WITH base AS (
+                SELECT LOWER(s.user) AS u, s.event_timestamp AS ts
+                FROM {SUMO_EVENTS_TABLE} s
+                WHERE {user_filter}
+            ),
+            first_seen AS (SELECT u, MIN(ts) AS f FROM base GROUP BY u),
+            um AS (
+                SELECT DISTINCT u, DATE_TRUNC('MINUTE', ts) AS m
+                FROM base WHERE ts >= DATE_SUB(CURRENT_DATE(), 60)
+            ),
+            lagged AS (SELECT u, m, LAG(m) OVER (PARTITION BY u ORDER BY m) AS pm FROM um),
+            agg AS (
+                SELECT
+                    COUNT(DISTINCT CASE WHEN m >= DATE_SUB(CURRENT_DATE(), 30) THEN u END) AS users_cur,
+                    COUNT(DISTINCT CASE WHEN m <  DATE_SUB(CURRENT_DATE(), 30) THEN u END) AS users_prev,
+                    SUM(CASE WHEN m >= DATE_SUB(CURRENT_DATE(), 30)
+                              AND (pm IS NULL OR pm < m - INTERVAL 30 MINUTES) THEN 1 ELSE 0 END) AS sessions_cur,
+                    SUM(CASE WHEN m <  DATE_SUB(CURRENT_DATE(), 30)
+                              AND (pm IS NULL OR pm < m - INTERVAL 30 MINUTES) THEN 1 ELSE 0 END) AS sessions_prev,
+                    SUM(CASE WHEN m >= DATE_SUB(CURRENT_DATE(), 30) THEN 1 ELSE 0 END) AS minutes_cur,
+                    SUM(CASE WHEN m <  DATE_SUB(CURRENT_DATE(), 30) THEN 1 ELSE 0 END) AS minutes_prev
+                FROM lagged
+            ),
+            newu AS (
+                SELECT
+                    SUM(CASE WHEN f >= DATE_SUB(CURRENT_DATE(), 30) THEN 1 ELSE 0 END) AS new_cur,
+                    SUM(CASE WHEN f >= DATE_SUB(CURRENT_DATE(), 60)
+                              AND f <  DATE_SUB(CURRENT_DATE(), 30) THEN 1 ELSE 0 END) AS new_prev
+                FROM first_seen
+            ),
+            src AS (
+                SELECT ARRAY_JOIN(COLLECT_SET(s.collector_name), '|') AS collectors
+                FROM {SUMO_EVENTS_TABLE} s
+                WHERE s.resolved_account_id = '{safe_id}'
+                  AND s.environment_guess = 'Production'
+                  AND s.log_source = 'iis_access_log'
+                  AND s.event_timestamp >= DATE_SUB(CURRENT_DATE(), 60)
+            )
+            SELECT agg.*, newu.*, src.collectors
+            FROM agg CROSS JOIN newu CROSS JOIN src
+        """
+
+        def run(query: str, one: bool = False):
             with self.get_connection() as conn:
                 if conn is None:
-                    logger.warning("_fetch_pendo_usage: no connection")
-                    return self._empty_usage()
-
-                safe_name = self._sql_escape(account_name)
+                    return None
                 cursor = conn.cursor()
-
-                # Step 1: Find pendo account IDs for this customer
-                id_query = f"""
-                    SELECT pc.id
-                    FROM {PENDO_ACCOUNTS} pc
-                    WHERE pc.name = '{safe_name}'
-                """
-                cursor.execute(id_query)
-                pendo_rows = cursor.fetchall()
-                pendo_ids = [r[0] for r in pendo_rows if r[0]]
-
-                if not pendo_ids:
-                    logger.info(f"_fetch_pendo_usage: no pendo accounts found for '{account_name}'")
-                    cursor.close()
-                    return self._empty_usage()
-
-                logger.info(f"_fetch_pendo_usage: found {len(pendo_ids)} pendo account(s)")
-                ids_in = ", ".join([f"'{self._sql_escape(pid)}'" for pid in pendo_ids])
-
-                # ── Tab 1: Account-level daily metrics ──
-                daily_query = f"""
-                    SELECT
-                        date_day,
-                        SUM(COALESCE(count_active_visitors, 0)) AS active_visitors,
-                        SUM(COALESCE(sum_minutes, 0)) AS sum_minutes,
-                        SUM(COALESCE(sum_events, 0)) AS sum_events,
-                        SUM(COALESCE(count_pages_viewed, 0)) AS pages_viewed,
-                        SUM(COALESCE(count_features_clicked, 0)) AS features_clicked,
-                        SUM(COALESCE(count_page_viewing_visitors, 0)) AS page_viewing_visitors,
-                        SUM(COALESCE(count_feature_clicking_visitors, 0)) AS feature_clicking_visitors
-                    FROM {PENDO_ACCOUNT_DAILY}
-                    WHERE account_id IN ({ids_in})
-                      AND date_day >= DATE_SUB(CURRENT_DATE(), 365)
-                    GROUP BY date_day
-                    ORDER BY date_day ASC
-                """
-                cursor.execute(daily_query)
-                daily_rows = cursor.fetchall()
-
-                daily_metrics = []
-                for row in daily_rows:
-                    active = int(row[1]) if row[1] else 0
-                    mins = float(row[2]) if row[2] else 0.0
-                    daily_metrics.append(PendoDailyMetric(
-                        date_day=str(row[0])[:10] if row[0] else "",
-                        active_visitors=active,
-                        sum_minutes=mins,
-                        sum_events=int(row[3]) if row[3] else 0,
-                        pages_viewed=int(row[4]) if row[4] else 0,
-                        features_clicked=int(row[5]) if row[5] else 0,
-                        page_viewing_visitors=int(row[6]) if row[6] else 0,
-                        feature_clicking_visitors=int(row[7]) if row[7] else 0,
-                        avg_minutes_per_user=round(mins / active, 1) if active > 0 else 0.0,
-                    ))
-
-                # ── Tab 2: Feature-level daily metrics (join through dim_pendo_visitor) ──
-                pendo_features = PendoTabData()
-                try:
-                    feat_query = f"""
-                        SELECT
-                            f.date_day,
-                            f.feature_id,
-                            COALESCE(f.feature_name, f.feature_id) AS feature_name,
-                            SUM(COALESCE(f.sum_clicks, 0)) AS clicks,
-                            SUM(COALESCE(f.count_visitors, 0)) AS unique_visitors
-                        FROM {PENDO_FEATURE_DAILY} f
-                        WHERE f.group_id IN ({ids_in})
-                          AND f.date_day >= DATE_SUB(CURRENT_DATE(), 365)
-                        GROUP BY f.date_day, f.feature_id, f.feature_name
-                        ORDER BY f.date_day ASC
-                    """
-                    cursor.execute(feat_query)
-                    feat_rows = cursor.fetchall()
-
-                    feat_daily = []
-                    feat_totals = {}
-                    for row in feat_rows:
-                        fname = str(row[2]) if row[2] else str(row[1])
-                        clicks = int(row[3]) if row[3] else 0
-                        uvs = int(row[4]) if row[4] else 0
-                        feat_daily.append({
-                            "date_day": str(row[0])[:10],
-                            "feature_name": fname,
-                            "clicks": clicks,
-                            "unique_visitors": uvs,
-                        })
-                        if fname not in feat_totals:
-                            feat_totals[fname] = {"clicks": 0, "visitors": 0}
-                        feat_totals[fname]["clicks"] += clicks
-                        feat_totals[fname]["visitors"] = max(feat_totals[fname]["visitors"], uvs)
-
-                    top_features = sorted(feat_totals.items(), key=lambda x: x[1]["clicks"], reverse=True)[:20]
-                    pendo_features = PendoTabData(
-                        daily=feat_daily,
-                        top_items=[{"name": k, **v} for k, v in top_features],
-                        total_data_days=len(set(d["date_day"] for d in feat_daily)),
-                    )
-                    logger.info(f"_fetch_pendo_usage: features — {len(feat_daily)} rows, {len(top_features)} unique features")
-                except Exception as e:
-                    logger.warning(f"_fetch_pendo_usage: feature query failed: {e}")
-
-                # ── Tab 3: Visitor daily metrics (join through dim_pendo_visitor) ──
-                pendo_visitors = PendoTabData()
-                try:
-                    vis_query = f"""
-                        SELECT
-                            vdm.date_day,
-                            COUNT(DISTINCT vdm.visitor_id) AS unique_visitors,
-                            SUM(COALESCE(vdm.sum_minutes, 0)) AS sum_minutes,
-                            SUM(COALESCE(vdm.sum_events, 0)) AS sum_events,
-                            SUM(COALESCE(vdm.count_pages_viewed, 0)) AS pages_viewed,
-                            SUM(COALESCE(vdm.count_features_clicked, 0)) AS features_clicked
-                        FROM {PENDO_VISITOR_DAILY} vdm
-                        JOIN silver.silver_layer.dim_pendo_visitor dv
-                            ON vdm.visitor_id = dv.visitor_id
-                        WHERE dv.account_id IN ({ids_in})
-                          AND vdm.date_day >= DATE_SUB(CURRENT_DATE(), 365)
-                          AND vdm.visitor_id IS NOT NULL
-                        GROUP BY vdm.date_day
-                        ORDER BY vdm.date_day ASC
-                    """
-                    cursor.execute(vis_query)
-                    vis_rows = cursor.fetchall()
-
-                    vis_daily = []
-                    for row in vis_rows:
-                        vis_daily.append({
-                            "date_day": str(row[0])[:10],
-                            "unique_visitors": int(row[1]) if row[1] else 0,
-                            "sum_minutes": float(row[2]) if row[2] else 0.0,
-                            "sum_events": int(row[3]) if row[3] else 0,
-                            "pages_viewed": int(row[4]) if row[4] else 0,
-                            "features_clicked": int(row[5]) if row[5] else 0,
-                        })
-
-                    # Visitor-level breakdown (top visitors by engagement)
-                    vis_top_query = f"""
-                        SELECT
-                            vdm.visitor_id,
-                            MAX(vdm.date_day) AS last_active,
-                            ROUND(SUM(COALESCE(vdm.sum_minutes, 0)), 1) AS total_minutes,
-                            COUNT(DISTINCT vdm.date_day) AS active_days,
-                            SUM(COALESCE(vdm.count_pages_viewed, 0)) AS total_pages,
-                            SUM(COALESCE(vdm.count_features_clicked, 0)) AS total_features
-                        FROM {PENDO_VISITOR_DAILY} vdm
-                        JOIN silver.silver_layer.dim_pendo_visitor dv
-                            ON vdm.visitor_id = dv.visitor_id
-                        WHERE dv.account_id IN ({ids_in})
-                          AND vdm.date_day >= DATE_SUB(CURRENT_DATE(), 365)
-                          AND vdm.visitor_id IS NOT NULL
-                        GROUP BY vdm.visitor_id
-                        ORDER BY total_minutes DESC
-                        LIMIT 30
-                    """
-                    cursor.execute(vis_top_query)
-                    vis_top_rows = cursor.fetchall()
-                    vis_top_items = []
-                    for vr in vis_top_rows:
-                        vis_top_items.append({
-                            "visitor_id": str(vr[0]) if vr[0] else "",
-                            "last_active": str(vr[1])[:10] if vr[1] else "",
-                            "total_minutes": float(vr[2]) if vr[2] else 0.0,
-                            "active_days": int(vr[3]) if vr[3] else 0,
-                            "total_pages": int(vr[4]) if vr[4] else 0,
-                            "total_features": int(vr[5]) if vr[5] else 0,
-                        })
-                    logger.info(f"_fetch_pendo_usage: top visitors — {len(vis_top_items)}")
-
-                    pendo_visitors = PendoTabData(
-                        daily=vis_daily,
-                        top_items=vis_top_items,
-                        total_data_days=len(vis_daily),
-                    )
-                    logger.info(f"_fetch_pendo_usage: visitors — {len(vis_daily)} rows, {len(vis_top_items)} top visitors")
-                except Exception as e:
-                    logger.warning(f"_fetch_pendo_usage: visitor query failed: {e}")
-
-                # ── Tab 4: Page daily metrics ──
-                pendo_pages = PendoTabData()
-                try:
-                    page_query = f"""
-                        SELECT
-                            p.date_day,
-                            p.page_id,
-                            COALESCE(p.page_name, p.page_id) AS page_name,
-                            SUM(COALESCE(p.sum_pageviews, 0)) AS views,
-                            SUM(COALESCE(p.count_visitors, 0)) AS unique_visitors
-                        FROM {PENDO_PAGE_DAILY} p
-                        WHERE p.group_id IN ({ids_in})
-                          AND p.date_day >= DATE_SUB(CURRENT_DATE(), 365)
-                        GROUP BY p.date_day, p.page_id, p.page_name
-                        ORDER BY p.date_day ASC
-                    """
-                    cursor.execute(page_query)
-                    page_rows = cursor.fetchall()
-
-                    page_daily = []
-                    page_totals = {}
-                    for row in page_rows:
-                        pname = str(row[2]) if row[2] else str(row[1])
-                        views = int(row[3]) if row[3] else 0
-                        uvs = int(row[4]) if row[4] else 0
-                        page_daily.append({
-                            "date_day": str(row[0])[:10],
-                            "page_name": pname,
-                            "views": views,
-                            "unique_visitors": uvs,
-                        })
-                        if pname not in page_totals:
-                            page_totals[pname] = {"views": 0, "visitors": 0}
-                        page_totals[pname]["views"] += views
-                        page_totals[pname]["visitors"] = max(page_totals[pname]["visitors"], uvs)
-
-                    top_pages = sorted(page_totals.items(), key=lambda x: x[1]["views"], reverse=True)[:20]
-                    pendo_pages = PendoTabData(
-                        daily=page_daily,
-                        top_items=[{"name": k, **v} for k, v in top_pages],
-                        total_data_days=len(set(d["date_day"] for d in page_daily)),
-                    )
-                    logger.info(f"_fetch_pendo_usage: pages — {len(page_daily)} rows, {len(top_pages)} unique pages")
-                except Exception as e:
-                    logger.warning(f"_fetch_pendo_usage: page query failed: {e}")
-
-                # ── Compute 6 KPIs from hourly event tables ──
-                PENDO_PAGE_EVENT = "workspace.pendo_stg_pendo.stg_pendo__page_event"
-                PENDO_EVENT = "workspace.pendo_stg_pendo.stg_pendo__event"
-                PENDO_VISITOR_DIM = "silver.silver_layer.dim_pendo_visitor"
-
-                kpi_query = f"""
-                    WITH page_hours AS (
-                        SELECT DISTINCT visitor_id, occurred_at,
-                            CASE WHEN occurred_at >= CURRENT_DATE() - INTERVAL 30 DAYS THEN 'current' ELSE 'previous' END AS period
-                        FROM {PENDO_PAGE_EVENT}
-                        WHERE account_id IN ({ids_in})
-                          AND occurred_at >= CURRENT_DATE() - INTERVAL 60 DAYS
-                    ),
-                    with_lag AS (
-                        SELECT visitor_id, occurred_at, period,
-                            LAG(occurred_at) OVER (PARTITION BY visitor_id ORDER BY occurred_at) AS prev_hour
-                        FROM page_hours
-                    ),
-                    sessions_data AS (
-                        SELECT
-                            SUM(CASE WHEN period = 'current' AND (prev_hour IS NULL OR TIMESTAMPDIFF(HOUR, prev_hour, occurred_at) > 1) THEN 1 ELSE 0 END) AS sessions_current,
-                            SUM(CASE WHEN period = 'previous' AND (prev_hour IS NULL OR TIMESTAMPDIFF(HOUR, prev_hour, occurred_at) > 1) THEN 1 ELSE 0 END) AS sessions_previous
-                        FROM with_lag
-                    ),
-                    traffic_data AS (
-                        SELECT
-                            COUNT(DISTINCT CASE WHEN occurred_at >= CURRENT_DATE() - INTERVAL 30 DAYS THEN visitor_id END) AS traffic_current,
-                            COUNT(DISTINCT CASE WHEN occurred_at < CURRENT_DATE() - INTERVAL 30 DAYS THEN visitor_id END) AS traffic_previous
-                        FROM {PENDO_PAGE_EVENT}
-                        WHERE account_id IN ({ids_in})
-                          AND occurred_at >= CURRENT_DATE() - INTERVAL 60 DAYS
-                    ),
-                    new_traffic_data AS (
-                        SELECT
-                            COUNT(CASE WHEN first_visit_at >= CURRENT_DATE() - INTERVAL 30 DAYS THEN 1 END) AS new_traffic_current,
-                            COUNT(CASE WHEN first_visit_at < CURRENT_DATE() - INTERVAL 30 DAYS AND first_visit_at >= CURRENT_DATE() - INTERVAL 60 DAYS THEN 1 END) AS new_traffic_previous
-                        FROM {PENDO_VISITOR_DIM}
-                        WHERE account_id IN ({ids_in})
-                          AND system_current_flag = true
-                          AND first_visit_at >= CURRENT_DATE() - INTERVAL 60 DAYS
-                    ),
-                    minutes_data AS (
-                        SELECT
-                            COALESCE(SUM(CASE WHEN occurred_at >= CURRENT_DATE() - INTERVAL 30 DAYS THEN num_minutes END), 0) AS total_minutes_current,
-                            COUNT(DISTINCT CASE WHEN occurred_at >= CURRENT_DATE() - INTERVAL 30 DAYS THEN visitor_id END) AS event_visitors_current,
-                            COALESCE(SUM(CASE WHEN occurred_at < CURRENT_DATE() - INTERVAL 30 DAYS THEN num_minutes END), 0) AS total_minutes_previous,
-                            COUNT(DISTINCT CASE WHEN occurred_at < CURRENT_DATE() - INTERVAL 30 DAYS THEN visitor_id END) AS event_visitors_previous
-                        FROM {PENDO_EVENT}
-                        WHERE account_id IN ({ids_in})
-                          AND occurred_at >= CURRENT_DATE() - INTERVAL 60 DAYS
-                    )
-                    SELECT t.*, nt.*, s.*, m.*
-                    FROM traffic_data t
-                    CROSS JOIN new_traffic_data nt
-                    CROSS JOIN sessions_data s
-                    CROSS JOIN minutes_data m
-                """
-                cursor.execute(kpi_query)
-                kpi_row = cursor.fetchone()
+                cursor.execute(query)
+                out = cursor.fetchone() if one else cursor.fetchall()
                 cursor.close()
+                return out
 
-                traffic_cur = int(kpi_row[0] or 0)
-                traffic_prev = int(kpi_row[1] or 0)
-                new_traffic_cur = int(kpi_row[2] or 0)
-                new_traffic_prev = int(kpi_row[3] or 0)
-                sessions_cur = int(kpi_row[4] or 0)
-                sessions_prev = int(kpi_row[5] or 0)
-                minutes_cur = float(kpi_row[6] or 0)
-                ev_visitors_cur = int(kpi_row[7] or 0)
-                minutes_prev = float(kpi_row[8] or 0)
-                ev_visitors_prev = int(kpi_row[9] or 0)
-
-                avg_session_time_cur = round(minutes_cur / sessions_cur, 1) if sessions_cur > 0 else 0.0
-                avg_session_time_prev = round(minutes_prev / sessions_prev, 1) if sessions_prev > 0 else 0.0
-                avg_sessions_cur = round(sessions_cur / traffic_cur, 2) if traffic_cur > 0 else 0.0
-                avg_sessions_prev = round(sessions_prev / traffic_prev, 2) if traffic_prev > 0 else 0.0
-                avg_time_cur = round(minutes_cur / ev_visitors_cur, 1) if ev_visitors_cur > 0 else 0.0
-                avg_time_prev = round(minutes_prev / ev_visitors_prev, 1) if ev_visitors_prev > 0 else 0.0
-
-                def pct_change(cur, prev):
-                    if prev == 0:
-                        return 100.0 if cur > 0 else 0.0
-                    return round(((cur - prev) / prev) * 100.0, 1)
-
-                summary = PendoUsageSummary(
-                    traffic_current=traffic_cur,
-                    traffic_previous=traffic_prev,
-                    traffic_change_pct=pct_change(traffic_cur, traffic_prev),
-                    new_traffic_current=new_traffic_cur,
-                    new_traffic_previous=new_traffic_prev,
-                    new_traffic_change_pct=pct_change(new_traffic_cur, new_traffic_prev),
-                    sessions_current=sessions_cur,
-                    sessions_previous=sessions_prev,
-                    sessions_change_pct=pct_change(sessions_cur, sessions_prev),
-                    total_minutes_current=minutes_cur,
-                    total_minutes_previous=minutes_prev,
-                    event_visitors_current=ev_visitors_cur,
-                    event_visitors_previous=ev_visitors_prev,
-                    avg_session_time_current=avg_session_time_cur,
-                    avg_session_time_previous=avg_session_time_prev,
-                    avg_session_time_change_pct=pct_change(avg_session_time_cur, avg_session_time_prev),
-                    avg_sessions_current=avg_sessions_cur,
-                    avg_sessions_previous=avg_sessions_prev,
-                    avg_sessions_change_pct=pct_change(avg_sessions_cur, avg_sessions_prev),
-                    avg_time_on_app_current=avg_time_cur,
-                    avg_time_on_app_previous=avg_time_prev,
-                    avg_time_on_app_change_pct=pct_change(avg_time_cur, avg_time_prev),
-                    total_data_days=len(daily_metrics),
-                    pendo_account_ids=pendo_ids,
-                )
-
-                usage_history = [
-                    UsageTrend(date=m.date_day, value=float(m.active_visitors), metric="active_visitors")
-                    for m in daily_metrics
-                ]
-
-                trend = "stable"
-                if summary.traffic_change_pct > 5:
-                    trend = "increasing"
-                elif summary.traffic_change_pct < -5:
-                    trend = "declining"
-
-                return UsageAnalysis(
-                    current_usage=float(traffic_cur),
-                    previous_usage=float(traffic_prev),
-                    change_percent=summary.traffic_change_pct,
-                    trend=trend,
-                    usage_history=usage_history,
-                    features_adopted=[],
-                    pendo_summary=summary,
-                    pendo_daily=daily_metrics,
-                    pendo_features=pendo_features,
-                    pendo_visitors=pendo_visitors,
-                    pendo_pages=pendo_pages,
-                    has_pendo_data=True,
-                )
-
+        try:
+            # Two connections in parallel: the year of detail and the 60-day KPIs.
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                tab_future = pool.submit(run, tab_query)
+                kpi_future = pool.submit(run, kpi_query, True)
+                tab_rows = tab_future.result() or []
+                kpi_row = kpi_future.result()
         except Exception as e:
-            logger.error(f"_fetch_pendo_usage error: {e}", exc_info=True)
+            logger.error(f"_fetch_usage error for {account_id}: {e}", exc_info=True)
             return self._empty_usage()
+
+        day_rows = sorted((r for r in tab_rows if r[0] == "day"), key=lambda r: str(r[1]))
+        if not day_rows:
+            logger.info(f"_fetch_usage: no Sumo usage for {account_id}")
+            return self._empty_usage()
+
+        def num(v) -> int:
+            return int(v or 0)
+
+        # ── Account tab + visitor trend: one row per day ──
+        daily_metrics = []
+        vis_daily = []
+        for r in day_rows:
+            day, users, minutes = str(r[1])[:10], num(r[3]), num(r[4])
+            daily_metrics.append(PendoDailyMetric(
+                date_day=day,
+                active_visitors=users,
+                sum_minutes=float(minutes),
+                sum_events=num(r[5]),
+                pages_viewed=num(r[6]),
+                features_clicked=num(r[7]),
+                page_viewing_visitors=num(r[8]),
+                feature_clicking_visitors=num(r[9]),
+                avg_minutes_per_user=round(minutes / users, 1) if users > 0 else 0.0,
+            ))
+            vis_daily.append({
+                "date_day": day,
+                "unique_visitors": users,
+                "sum_minutes": float(minutes),
+                "sum_events": num(r[5]),
+                "pages_viewed": num(r[6]),
+                "features_clicked": num(r[7]),
+            })
+
+        # ── Features / Pages tabs ──
+        # The chart only sums each day's values, so daily is one total per day (one row
+        # per item per day ran to ~900 KB for the largest accounts). Top items are over
+        # the year, names merged case-insensitively.
+        def item_tab(kind: str, value_key: str, name_key: str, value_col: int,
+                     users_col: int) -> PendoTabData:
+            day_users = {str(r[1])[:10]: num(r[users_col]) for r in day_rows}
+            labels: dict = {}
+            totals: dict = {}
+            per_day: dict = {}
+            for r in (r for r in tab_rows if r[0] == kind):
+                label = labels.setdefault(str(r[2] or "").lower(), self._usage_label(str(r[2] or "")))
+                value, users = num(r[value_col]), num(r[3])
+                day = str(r[1])[:10]
+                per_day[day] = per_day.get(day, 0) + value
+                t = totals.setdefault(label, {value_key: 0, "visitors": 0})
+                t[value_key] += value
+                t["visitors"] = max(t["visitors"], users)
+            top = sorted(totals.items(), key=lambda x: x[1][value_key], reverse=True)[:20]
+            return PendoTabData(
+                daily=[{"date_day": d, name_key: "All", value_key: v, "unique_visitors": day_users.get(d, 0)}
+                       for d, v in sorted(per_day.items())],
+                top_items=[{"name": k, **v} for k, v in top],
+                total_data_days=len(per_day),
+            )
+
+        features = item_tab("feature", "clicks", "feature_name", 7, 9)
+        pages = item_tab("page", "views", "page_name", 6, 8)
+
+        # ── Visitors tab: most active users over the year ──
+        user_rows = sorted((r for r in tab_rows if r[0] == "user"), key=lambda r: num(r[4]), reverse=True)[:30]
+        visitors = PendoTabData(
+            daily=vis_daily,
+            top_items=[{
+                "visitor_id": str(r[2] or ""),
+                "last_active": str(r[1])[:10] if r[1] else "",
+                "total_minutes": float(num(r[4])),
+                "active_days": num(r[3]),
+                "total_pages": num(r[6]),
+                "total_features": num(r[7]),
+            } for r in user_rows],
+            total_data_days=len(vis_daily),
+        )
+
+        # ── KPIs ──
+        k = list(kpi_row) if kpi_row else [0] * 8 + [""]
+        users_cur, users_prev = num(k[0]), num(k[1])
+        sessions_cur, sessions_prev = num(k[2]), num(k[3])
+        minutes_cur, minutes_prev = float(num(k[4])), float(num(k[5]))
+        new_cur, new_prev = num(k[6]), num(k[7])
+        collectors = sorted(c for c in str(k[8] or "").split("|") if c)
+
+        def pct_change(cur, prev):
+            if prev == 0:
+                return 100.0 if cur > 0 else 0.0
+            return round(((cur - prev) / prev) * 100.0, 1)
+
+        def ratio(a, b, digits=1):
+            return round(a / b, digits) if b > 0 else 0.0
+
+        avg_session_cur, avg_session_prev = ratio(minutes_cur, sessions_cur), ratio(minutes_prev, sessions_prev)
+        avg_sessions_cur, avg_sessions_prev = ratio(sessions_cur, users_cur, 2), ratio(sessions_prev, users_prev, 2)
+        avg_time_cur, avg_time_prev = ratio(minutes_cur, users_cur), ratio(minutes_prev, users_prev)
+
+        summary = PendoUsageSummary(
+            traffic_current=users_cur,
+            traffic_previous=users_prev,
+            traffic_change_pct=pct_change(users_cur, users_prev),
+            new_traffic_current=new_cur,
+            new_traffic_previous=new_prev,
+            new_traffic_change_pct=pct_change(new_cur, new_prev),
+            sessions_current=sessions_cur,
+            sessions_previous=sessions_prev,
+            sessions_change_pct=pct_change(sessions_cur, sessions_prev),
+            total_minutes_current=minutes_cur,
+            total_minutes_previous=minutes_prev,
+            event_visitors_current=users_cur,
+            event_visitors_previous=users_prev,
+            avg_session_time_current=avg_session_cur,
+            avg_session_time_previous=avg_session_prev,
+            avg_session_time_change_pct=pct_change(avg_session_cur, avg_session_prev),
+            avg_sessions_current=avg_sessions_cur,
+            avg_sessions_previous=avg_sessions_prev,
+            avg_sessions_change_pct=pct_change(avg_sessions_cur, avg_sessions_prev),
+            avg_time_on_app_current=avg_time_cur,
+            avg_time_on_app_previous=avg_time_prev,
+            avg_time_on_app_change_pct=pct_change(avg_time_cur, avg_time_prev),
+            total_data_days=len(daily_metrics),
+            pendo_account_ids=collectors,  # Sumo collectors (the customer's environments)
+        )
+
+        trend = "stable"
+        if summary.traffic_change_pct > 5:
+            trend = "increasing"
+        elif summary.traffic_change_pct < -5:
+            trend = "declining"
+
+        logger.info(
+            f"_fetch_usage: {account_id} {len(daily_metrics)} days, {users_cur} users (was {users_prev}), "
+            f"{len(features.top_items)} features, {len(pages.top_items)} pages"
+        )
+        return UsageAnalysis(
+            current_usage=float(users_cur),
+            previous_usage=float(users_prev),
+            change_percent=summary.traffic_change_pct,
+            trend=trend,
+            usage_history=[
+                UsageTrend(date=m.date_day, value=float(m.active_visitors), metric="active_visitors")
+                for m in daily_metrics
+            ],
+            features_adopted=[],
+            pendo_summary=summary,
+            pendo_daily=daily_metrics,
+            pendo_features=features,
+            pendo_visitors=visitors,
+            pendo_pages=pages,
+            has_pendo_data=True,
+        )
 
     def _empty_usage(self, pendo_ids: list = None) -> UsageAnalysis:
         """Return empty usage analysis."""
@@ -5563,13 +5255,13 @@ class DatabricksService:
         with ThreadPoolExecutor(max_workers=5) as pool:
             gong_future = pool.submit(self._fetch_gong_activity, account_detail.id)
             support_future = pool.submit(self.get_support_analysis, account_detail.name)
-            pendo_future = pool.submit(self._fetch_pendo_usage, account_detail.name)
+            usage_future = pool.submit(self._fetch_usage, account_detail.id)
             contract_future = pool.submit(self._fetch_contract_context, account_detail)
             licensing_future = pool.submit(self._fetch_salesforce_licensing, account_detail.id)
 
             gong_activity = gong_future.result()
             support_analysis = support_future.result()
-            usage_analysis = pendo_future.result()
+            usage_analysis = usage_future.result()
             contract = contract_future.result()
             salesforce_licensing = licensing_future.result()
 

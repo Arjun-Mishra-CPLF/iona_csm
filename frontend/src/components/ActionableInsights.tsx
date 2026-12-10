@@ -158,12 +158,12 @@ export function ActionableInsights({ metrics, isLoading, activeKpi, onKpiClick, 
           cardBg="bg-amber-50/40"
           iconColor="text-amber-500"
           title={isLoading ? '...' : `${usageDecline} Product Usage Declining`}
-          description="Pendo active visitors dropped 20%+ vs prior month."
+          description="Active users (Sumo Logic) dropped 20%+ vs the prior 30 days."
           actionLabel="Review Accounts"
           actionColor="text-amber-600"
           onClick={() => onKpiClick(activeKpi === 'usage_decline' ? 'all' : 'usage_decline')}
           isActive={activeKpi === 'usage_decline'}
-          tooltip="Based on Pendo visitor data. Counts accounts where active users dropped 20% or more compared to the previous 30-day period. Not all accounts have Pendo integrated."
+          tooltip="Based on Sumo Logic login data from each customer's Production environment. Counts accounts where active users dropped 20% or more compared to the previous 30-day period (accounts with fewer than 5 users before are left out). Not all accounts send data to Sumo Logic."
           delta={metrics?.usage_decline_delta}
           invertDelta
         />

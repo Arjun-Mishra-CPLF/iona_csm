@@ -90,7 +90,7 @@ const WIDGET_DEFINITIONS: WidgetDefinition[] = [
     defaultVisible: true,
   },
   { id: 'support', type: 'support', title: 'Support Risk', icon: <Headphones className="w-4 h-4" />, defaultSize: 1, defaultVisible: true },
-  { id: 'usage', type: 'usage', title: 'Product Usage — Pendo', icon: <TrendingUp className="w-4 h-4" />, defaultSize: 1, defaultVisible: true },
+  { id: 'usage', type: 'usage', title: 'Product Usage — Sumo Logic', icon: <TrendingUp className="w-4 h-4" />, defaultSize: 1, defaultVisible: true },
   { id: 'health', type: 'health', title: 'Health Score', icon: <Activity className="w-4 h-4" />, defaultSize: 1, defaultVisible: false, underDevelopment: true },
   { id: 'alerts', type: 'alerts', title: 'Action Alerts', icon: <Bell className="w-4 h-4" />, defaultSize: 2, defaultVisible: false, underDevelopment: true },
   { id: 'risk', type: 'risk', title: 'Churn Risk', icon: <AlertTriangle className="w-4 h-4" />, defaultSize: 1, defaultVisible: false, underDevelopment: true },
